@@ -1,0 +1,89 @@
+# ViaZen VPS Setup V1.0
+
+中文一键部署向导。S-UI 管理节点和原生订阅，Sub-Store 负责可选聚合。当前交付经过隔离测试，生产验收情况以 [测试结果](TEST_RESULTS.md) 和 [48 节需求对照](REQUIREMENTS.md) 为准。
+
+## 在 VPS 的 SSH 终端一键启动 v1.0.0
+
+复制下面一行到兼容的 VPS。命令检查基础依赖，通过 HTTPS 下载固定发行件，按冻结时记录的 SHA-256 验证并保留本地脚本，然后进入中文菜单。首次部署选择 **01 一键部署向导**。
+
+```bash
+(set -eu; r=; if [ "$(id -u)" != 0 ]; then command -v sudo >/dev/null || { echo "请用 root 登录或安装 sudo" >&2; exit 1; }; r=sudo; fi; $r bash -ec '[[ -t 0 && -t 1 ]] || { echo "请在交互式 SSH 终端运行" >&2; exit 1; }; for x in curl sha256sum mktemp mv python3 systemctl ip ss openssl apt-get; do command -v "$x" >/dev/null || { echo "缺少 $x" >&2; exit 1; }; done; python3 -c "import sys; sys.exit(sys.version_info < (3,11))" && test -s /etc/ssl/certs/ca-certificates.crt || { echo "需要 Python 3.11+ 和系统 CA 证书" >&2; exit 1; }; umask 077; d=$(mktemp -d /var/tmp/viazen-v1.0.0.XXXXXXXX); cd "$d"; curl -fsSL --proto "=https" --proto-redir "=https" https://github.com/sj134187/viazen-vps-setup/releases/download/v1.0.0/viazen.sh -o download.part; echo "e11d479c4b5b7c5c6ac1cdd1743e815de2dcd680274764b46d76b586a8c54cea  download.part" | sha256sum -c -; mv download.part viazen.sh; echo "已保存 $PWD/viazen.sh"; exec bash ./viazen.sh')
+```
+
+部署后重新打开管理菜单：
+
+```bash
+sudo bash /usr/local/lib/viazen/viazen.sh
+```
+
+已用 root 登录时可省略 `sudo`。本版已完成 Debian 12、Debian 13、Ubuntu 24.04 LTS、Ubuntu 26.04 LTS 的基础隔离验收，可进行真实 VPS 试装。公开 CA、真实 Cloudflare 及客户端生产环境待验收。后续更新须单独选择并先备份，现有节点、数据库、证书和订阅地址应按版本迁移说明保留。
+
+[仓库](https://github.com/sj134187/viazen-vps-setup) · [中文发行说明](https://github.com/sj134187/viazen-vps-setup/releases/tag/v1.0.0) · [固定版脚本](https://github.com/sj134187/viazen-vps-setup/releases/download/v1.0.0/viazen.sh) · [完整八文件压缩包](https://github.com/sj134187/viazen-vps-setup/releases/download/v1.0.0/viazen-vps-setup-v1.0.0.zip) · [SHA-256 清单](https://github.com/sj134187/viazen-vps-setup/releases/download/v1.0.0/SHA256SUMS)
+
+## 本地文件启动
+
+同一个脚本面向四个 P0 验收目标：Debian 12、Debian 13、Ubuntu 24.04 LTS、Ubuntu 26.04 LTS，均为 x86_64。各系统的已通过范围见 [系统兼容验收](OS_COMPATIBILITY.md)。需要 systemd、Python 3.11+、curl、iproute2、OpenSSL、系统 CA 和可用 SSH。ViaZen 在确认后按需从当前系统仓库安装 nftables。Node.js、Nginx、Certbot 和 cloudflared 只在所选功能需要时才涉及。安装不会升级发行版、替换内核或更改系统 Python 包管理。
+
+在交付文件所在目录核对本地文件，然后运行：
+
+```bash
+sha256sum -c SHA256SUMS
+sudo bash viazen.sh
+```
+
+选择 **01 一键部署向导**。它会按顺序收集模式、入口、区域、子域名、端口及 DNS 方式。S-UI 安装后，按照终端提示在电脑打开 SSH 转发和官方后台，创建短期 API Token，再回到原向导粘贴。向导会直接进入证书、节点、回读、防火墙和订阅验证。Token 不回显或保存。初装故障保留阶段记录，DNS 或 Token 尚未准备好可继续选择 **01**。完成后再次打开菜单可使用 `sudo bash /usr/local/lib/viazen/viazen.sh`。
+
+## 安装后从哪里进入
+
+- **没有域名**。选 **01 → 7**，准备一个有权使用、可验证 TLS 1.3 和 HTTP/2 的 Reality 握手目标。用 **03** 查看官方生成的 Reality、SS2022 单节点 URI，管理走 SSH 隧道。需要远程 HTTPS 订阅时再进 **01** 申请或导入可信 IP 证书。新机也可以直接选 **01 → 5**。
+- **后台与密码**。**04** 显示 SSH 转发命令、后台路径、服务、监听和续期状态。**05 → 1** 查看初装记录，**05 → 3** 用旧密码改密，忘记密码用 **05 → 2**。重置期间管理端口临时限本机 root，正式密码经官方回环接口设置。操作中断后重新进入 **05 → 2**。初装记录在面板侧改密后即失效。
+- **聚合**。**06 → 6** 查看后端前缀和已发布集合的私密下载地址。网页管理需保持 SSH 隧道。发布橙云聚合前需要独立子域名、受支持端口、Full (strict) 和回源证书。现有灰云集合的地址与令牌保留。
+- **SSH 防护**。**14 → 8** 查看、启用或解除单个 IP 封禁。启用前保留当前 SSH，会话来源须可识别。若 sudo 未传递会话信息，可从原 SSH 终端执行 `sudo --preserve-env=SSH_CONNECTION bash viazen.sh`。系统已有 sshd jail 时优先复用。
+- **备份和回退**。**16 → 1/2** 创建或恢复同版本面板数据库，**16 → 3** 导出带 SHA-256 的 root 私有恢复包，包括证书私钥及集合来源。包未加密，移出服务器前请加密保管。恢复到另一台机器须重新核对软件版本、文件所有者、SSH 和防火墙、DNS、证书路径与定时器。外部 Tunnel 凭据、云安全组和 DNS 由原管理方备份。
+
+## 入口、DNS 和证书
+
+| 入口 | 对外发布和监听 | 条件 |
+| --- | --- | --- |
+| 无域名公网 IPv4 | 节点和原生订阅使用 IP，订阅使用独立 HTTPS 端口 | 需要公信 IP SAN 证书，并保留证书验证。不存在可信证书时只可经确认保留 Reality/SS2022，HTTPS 入口继续关闭 |
+| 灰云直连 | 直连节点域名，各节点独立端口 | 相应 A 记录需指向实际公网 IPv4，无不匹配的 AAAA |
+| 独立 HTTPS 订阅 | 默认使用 `sub-${服务器标识}` 子域名和独立端口 | 可自定域名，直连和订阅可用同一包含两项 SAN 的可信证书 |
+| Cloudflare CDN | 独立橙云 HTTPS 端口，S-UI VLESS WS | Full (strict)、站点启用 WebSocket、确认适用服务条款。ViaZen 校验可信回源并限制至官方回源地址 |
+| Named Tunnel | 外部 HTTPS 443，S-UI TLS 仅绑定回环 | 已配置并运行的官方 cloudflared、本地 JSON、独立精确回源路由、匹配 SNI、就绪检查、只读 DNS API 核对 UUID CNAME |
+| HTTPS 管理 | 独立灰云域名或已有可信证书的本机公网 IPv4，独立端口，通过 Nginx 到回环后台 | 独立来源白名单、外层随机账号、原 S-UI 登录。可在菜单 **09** 撤回，原 SSH 方式保持可用 |
+| 可选橙云原生订阅 | 独立域名，域名向导中单独选择，可与 CDN 节点共存 | 要求 API 确认橙云及 Full (strict)，限制官方回源范围并严格验证 HTTPS。公网待验收 |
+
+菜单 **08** 独立增加 CDN 或 Tunnel，不会为可选入口重写已通过验证的原订阅配置。标准 Cloudflare CDN 不承载 Hysteria2、TUIC、普通 TCP 代理或 UDP。任一入口出现失败时，可在隔离状态下恢复该次新增，正常直连继续运行。
+
+DNS 可手工完成，也可通过 **12** 预览并只创建明确授权的缺失 A 或 Tunnel CNAME，区分灰橙与解析范围。API 回读记录，遇到已存在的不同 A、AAAA 或 CNAME 会停止，正常记录保留。Cloudflare Token 需限制到单个授权区域的 Zone Read 与 DNS Edit。只读校验不要求 DNS Edit。无 Token 时橙云只显示公开边缘网段判断，具体代理状态须在控制台查证。当前发行包不自动创建 AAAA。
+
+所有独立 HTTPS 入口可导入可信链及私钥，域名可选 Certbot HTTP-01 或 Cloudflare DNS-01。若已有 TCP 80 服务，可选证书方式 **4**，在既有服务中预先配置 `/.well-known/acme-challenge/` 和仅管理员可写的目录。ViaZen 先实际读取随机测试文件，随后使用 Webroot，无需停止站点。IP standalone 需要 Certbot 5.3+，IP Webroot 需要 5.4+。两者用 Let's Encrypt shortlived，旧系统可经确认独立使用官方 Snap。项目续期用独立 Certbot 目录和定时器，每次验证 SAN、信任链和私钥，失败时保留原证书。受管默认拒绝策略只为 HTTP-01 临时开放 TCP 80，结束后恢复；云安全组及公网实际签发仍需另行验收。[Let's Encrypt IP 证书说明](https://letsencrypt.org/2026/03/11/shorter-certs-certbot/) · [Cloudflare HTTPS 端口](https://developers.cloudflare.com/fundamentals/reference/network-ports/) · [Cloudflare Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/) · [Tunnel 回源参数](https://developers.cloudflare.com/tunnel/reference/origin-parameters/)
+
+已有可信 IP 原生订阅的安装可通过 **08** 增加域名节点，同时保留原 IP 订阅。修改 DNS、切换正式域名或同时发布第二条原生订阅仍需检查限制。聚合下载可选择灰云域名、可信 IPv4 或独立橙云域名。
+
+## 模式、节点及订阅
+
+推荐部署包含 Hysteria2、TUIC v5、VLESS Reality Vision、AnyTLS、NaiveProxy HTTP/2、Shadowsocks 2022 和 VLESS WebSocket + TLS。NaiveProxy HTTP/2 已用真实 sing-box 客户端和系统信任的实验 CA 验证，原生客户端及公网仍待测。域名轻量模式选择前三种。无域名轻量只选 Reality 和 SS2022，完整 IP 推荐包含 Trojan，排除 Naive。全部兼容还纳入 Trojan TCP + TLS。自定义示例 `hy2,ws*2,trojan`。后期使用 **02** 批量新增，重复执行保留已经存在的同名入站和手工调整。
+
+**03** 从真实 S-UI 服务展示智能识别、通用 URI/Base64、Clash/Mihomo、sing-box JSON、Happ 地址。分享 URI 和二维码由原面板提供。新用户可直接在兼容客户端订阅远程 HTTPS，切换客户端无需迁移分流规则。S-UI 通用 URI 使用同站点 Base64 设置，聚合入口另外提供真正的远程纯 URI 与 Base64。[S-UI 固定版](https://github.com/alireza0/s-ui/releases/tag/v1.6.8) · [API 文档](https://github.com/alireza0/s-ui/wiki/API-Documentation)
+
+## 官方 Sub-Store
+
+整个网络只需部署一套。**06** 可按固定 SHA-256 安装官方 2.44.31 后端及 2.34.5 前端，或者连接已用 SSH 映射到本机回环的现有实例。安装需要 Node.js 22 或 24 及 nftables。当前系统源有兼容版本时，经确认可安装缺失依赖；旧运行时可继续供其他服务使用。经确认，项目可从 Node.js 官方下载并核验独立 24.22.3，仅供聚合服务使用。独立运行时升级须重新核对官方安全版本。Sub-Store 使用独立低权限账号和 SSH 转发管理，系统规则阻止本机、内网及云元数据访问。具备 DNS SAN 证书和 Nginx 时，可使用 **06 → 9** 添加同机 S-UI 来源，只给该账号开放一条专用回环 HTTPS 路径。IP SAN 同机来源额外需要可用的系统 Caddy 2，通过同一条回环桥接服务校验 IP 身份。Caddy 的默认网站不由 ViaZen 管理，请先核对端口。约 1 GB 的系统可先用基础部署，若长期资源不足，可独立部署聚合服务。
+
+同一菜单可录入机场 HTTPS、自建 VPS HTTPS 和独立节点 URI。可单条输入、多行粘贴或导入 Base64，每次最多 50 条；在受信终端输入空行结束，完全相同的 URI 只保留一条。集合由官方 API 保存或刷新，使用官方重名编号，保留同名的不同节点。HTTPS 聚合只开放集合下载的精确路径，可同时发布多个集合，逐个轮换、停用或删除访问标识。聚合提供纯 URI、Base64、Mihomo Provider、含代理组和规则的 Mihomo 完整配置及通用节点 JSON。匹配的集合另提供官方 sing-box 出站和带本机 mixed 入站的完整配置，后者需要 Nginx http_sub_module。Shadowrocket、Stash、Surge、Loon、Quantumult X 按上游实际可生成内容提供，完整 App 导入仍需设备验收。[Sub-Store](https://github.com/sub-store-org/Sub-Store) · [官方前端](https://github.com/sub-store-org/Sub-Store-Front-End)
+
+## 安全维护
+
+- **14** 打开端口和防火墙中心。可查看 TCP/UDP 监听、进程、节点及专用端口、实际 nftables 规则，建议空闲端口，按 TCP/UDP 新增或关闭受管规则，以及备份和恢复受管策略。S-UI 网页改动后使用 **14 → 4** 从官方配置和实际监听同步。活动 SSH、ACME、管理及回源端口等受保护；有其他监听者时拒绝关闭。活动的 UFW、firewalld 或未知基础链须由管理员先处理。云安全组请在厂商控制台分别放行需要的 TCP/UDP，公网可达性须从其他网络验证。
+- **19** 可试用默认拒绝。脚本必须确认活动 SSH 端口和全部已知节点协议，安排 90 秒定时回退。保留当前 SSH，在第二个会话验证后确认保存。云安全组仍须由管理员核对。
+- **15** 可用内核已有 BBR 与 fq，选择仅当前运行或持久化。只管理 ViaZen 的配置文件，可恢复原值。BBR 不等同于 QUIC 调优或任何线路提速保证。
+- **16** 保留官方同版本数据库备份与恢复。恢复需要备份时的域名、证书来源、端口和有效的既有 Token。证书私钥及系统配置另行保管。
+- **17** 核对中断批次。专用端口继续隔离，中断确认后才释放。**18** 管理 ViaZen 自身命令入口，已经由 Certbot 续期时先迁移钩子。
+- 公网连通性须实际从两个不同网络测试。手机、家庭 Wi-Fi、Xray/V2Ray 客户端和公网 DNS/ACME 未验收，未以监听或配置生成冒充成功。
+
+旧候选版和本轮七文件起点均已按原 SHA-256 保存。已启用新增入口的环境回退前，须先关闭新增入口并恢复对应的旧数据库、防火墙和证书状态。访问标识、数据库备份及私钥需按凭据级别保管。详细状态见 [需求对照](REQUIREMENTS.md) 和 [验收记录](TEST_RESULTS.md)。早期测试文档中的发布状态记录于功能冻结时。
+
+## 上游与发布边界
+
+八个交付文件中仅有 ViaZen 脚本、说明和校验清单。S-UI 与 Sub-Store 前端的固定版随附 GPL-3.0，Sub-Store 后端随附 AGPL-3.0。部署时从项目上游获取校验过的发行件。另行打包或镜像这些组件时需随包核对相应许可、声明和对应源码义务。[S-UI](https://github.com/alireza0/s-ui) · [Sub-Store 后端](https://github.com/sub-store-org/Sub-Store) · [Sub-Store 前端](https://github.com/sub-store-org/Sub-Store-Front-End)

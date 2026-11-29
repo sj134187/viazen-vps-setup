@@ -1,0 +1,98 @@
+# ViaZen VPS Setup V1.0 验收记录
+
+## 2026-11-29 冻结前定向验收
+
+| 实测项目 | 观察结果 |
+| --- | --- |
+| 无域名轻量 → 完整 | 干净 Debian 13，1 核、1 GiB。真实中文终端选择 01 → 7，登录官方面板获取 Token，创建 Reality 和 SS2022。读取两个官方 URI，从独立网络访问明文订阅失败。随后导入受信测试 IP 证书，增加 Trojan；保留原节点、端口及订阅身份，并实际读取 HTTPS JSON。此次升级使用本地测试 CA |
+| 系统与证书工具 | Debian 12、Debian 13、Ubuntu 24.04、Ubuntu 26.04 各自实际运行官方 Snap Certbot 5.10.0，逐机检查版本和 IP/证书配置选项。Ubuntu 24.04 测试盘原先仅剩 109 MiB，扩容后安装成功。未向公开 CA 提交订单 |
+| 真实续期调度 | Debian 13 临时测试机的 systemd 定时器实际触发 ViaZen 的续期命令，使用隔离的空操作签发客户端和有效测试证书，原 HTTPS 订阅继续工作。此前的测试 CA 轮换覆盖证书替换、实际重启、错误证书和保留有效配置 |
+| 账户与配置恢复包 | 四台分别调用官方 CLI 和回环 API 完成密码重置，并用新密码登录改回原测试密码。四台写出的恢复包均为 0600、散列匹配，已检查数据库及项目文件；有 Sub-Store 的系统也检查来源与集合导出。跨机整包恢复尚无实测 |
+| 旧节点与端口 | 四台分别回读真实 TLS 订阅、拒绝错误订阅凭据，调用官方 API 并同步实际 nft 规则。真实协议数据转发及低内存数据来自本文件后续各系统基线记录 |
+| IP 管理入口 | Debian 13 独立 IP HTTPS 后台使用测试 CA 的可信 IP SAN。无外层凭据返回 401，合法来源与外层密码取得官方登录页，其他来源持正确密码仍返回 403。随后关闭独立入口 |
+| 同机聚合 | Debian 13 系统未预装合适的 Node。实际使用专用 Node 24.22.3、Sub-Store 2.44.31 和发行版 Caddy 2.6.2；独立动态非 root 服务使用 systemd 凭据。以聚合 UID 通过 IP-SAN HTTPS 下载返回 200，正常转换至少七条节点。管理路径和附加查询被桥接拒绝 |
+| 完整远程配置 | Ubuntu 26.04 官方 Sub-Store → 私密 Nginx HTTPS。下载的完整 sing-box 配置由 Linux sing-box 1.14.5 校验通过。另取原始完整 Mihomo 配置及其 Provider，用本机 Mihomo 做配置检查通过。不同客户端原生设备导入仍待验 |
+| 批量输入 | 对真实官方 Sub-Store 使用 Linux 伪终端粘贴多行和 Base64。确认凭据未回显、完全相同的 URI 只存一次、格式错误的来源未写入。已实际回读官方数据并清理合成来源 |
+| SSH 防护 | 四种系统分别实际启用系统 Fail2ban 的 sshd jail，对文档保留地址执行一次测试封禁，核对地址进入项目 nft 集合，再单地址解封。原 SSH 通道可继续操作。测试未对真实账号发起密码猜测 |
+| 本轮重启 | Debian 12、Debian 13、Ubuntu 24.04 与 Ubuntu 26.04 分别从重启后的新 SSH 会话复查。Fail2ban、S-UI 和 ViaZen 防护均运行，私密 HTTPS 订阅可读，错误凭据被拒绝，端口同步通过。Debian 13 的 IP 桥接在重启后仍可从官方 Sub-Store 取回至少七个节点 |
+| 聚合回源限制 | Ubuntu 26.04 的真实 Nginx 使用合成来源清单，URI、完整 Mihomo 和完整 sing-box 三种下载均对授权来源返回 200、其他来源返回 403。此次测试替代了 Cloudflare 控制面，实际橙云仍待公网验收 |
+| 本地发布检查 | Bash 语法、ShellCheck 及内嵌 Python 编译通过。交付目录仅含八个规定文件，清单覆盖脚本及六份文档 |
+
+公开发行风险核对包括固定发行件校验及上游公告。sing-box 的历史 SOCKS 认证公告影响版本早于本项目固定核心。Sub-Store 的管理端保持回环，私密下载仅开放集合的固定路径。依赖全量漏洞扫描、第三方客户端供应链审计和生产安全保证均不在此次证据内。[sing-box 公告](https://github.com/SagerNet/sing-box/security/advisories/GHSA-r5hm-mp3j-285g) · [S-UI 公告](https://github.com/alireza0/s-ui/security/advisories) · [Sub-Store 发行记录](https://github.com/sub-store-org/Sub-Store/releases/tag/2.38.0) · [前端公告](https://github.com/sub-store-org/Sub-Store-Front-End/security/advisories)
+
+公网待验包括真实 HTTP-01、DNS-01、短期 IP 证书续期、云安全组、橙云缓存与回源、Named Tunnel、家庭 Wi-Fi 及移动网络。客户端待验包括 iOS、Android 和各应用的导入、刷新、DNS、IPv6 与断线行为。
+
+## 四系统及统一端口验收
+
+四台隔离虚拟机均为官方 x86_64 镜像、1 vCPU、1024 MiB。每台独立执行中文向导、官方二进制启动、真实面板登录和 API 授权，创建 VLESS WebSocket + TLS、Shadowsocks 2022，使用可信实验 CA 从 S-UI 获取远程 HTTPS 配置。详细系统及资源记录见 [OS_COMPATIBILITY.md](OS_COMPATIBILITY.md)。
+
+| 专项 | 实际结果 |
+| --- | --- |
+| Debian 12 路径 | 镜像起初未装 nftables。从本系统仓库安装 v1.0.6，实际挂载规则并重启。新 SSH、保护服务及订阅恢复。 |
+| Debian 13 无域名路径 | 向导使用公网 IP 形式、可信 IP SAN、真实节点和 HTTPS 订阅。错误 IP SAN 被拒绝。重启后实际 SSH 与订阅恢复。隔离地址及测试 CA 均不用于生产。 |
+| 无域名追加域名节点 | 在同一 Debian 13 IP 安装增加受信域名 WSS，第二隔离网络实际完成新域名 TLS；旧 IP 私密 HTTPS 地址逐字保持并同时包含既有与新节点。 |
+| Ubuntu 24.04 路径 | 真实固定包、API、受信订阅、协议回归和重启均通过。 |
+| Ubuntu 26.04 路径 | 首次启动只有约 300 MiB 可用磁盘，预检查正确停止。将隔离虚拟磁盘扩至 8 GiB 后再次部署。Python 3.14.4、systemd 259.9 和 nftables 1.1.6 下，启用默认拒绝后重启，新 SSH、规则、S-UI 和 HTTPS 均正常。 |
+| 协议与批量 | 灰云形态的 Debian 12、Ubuntu 24.04、Ubuntu 26.04 各自通过八种真实协议连接。Debian 13 的无域名形态通过七种兼容节点连接。每台用官方 API 追加，再次执行保留原入站 ID，对照实际 HTTPS 配置并通过 sing-box 向第二隔离网络真实转发。 |
+| 默认拒绝和 Webroot | 四台实际应用 nftables 并重载。第二隔离网络验证 SSH 与订阅端口可达，管理与无关端口不可达。HTTP-01 临时 TCP 80 放行时无关监听仍挡住，恢复后实际在监听的 TCP 80 再次被挡。IP 和域名 Webroot 在实际 HTTP 服务验证，探针已清理，拒绝普通账号可写目录。 |
+| BBR/fq | 四台分别使用原生模块实际启用 BBR/fq，验证持久配置写入并精确恢复初始设置。测试未测外部吞吐和 QUIC。 |
+| 端口同步 | Debian 13 实际经官方 API 改 S-UI 入站。旧 TCP 端口被其他进程占用时，拒绝变更规则。该进程退出后，同步新 TCP 并仅关闭旧 TCP，保留 UDP 入站及 HTTPS，禁止手工关 SSH。Debian 12 另测试仅授权 UDP、备份校验、已改用途的端口拒绝恢复及正确恢复。 |
+| 同机聚合 | Debian 13 上官方 Sub-Store 实际读取同机 HTTPS 限定桥接，常规内部目标仍受限。两个集合真实 HTTPS 并行可取，轮换其中一个地址只使自身旧地址失效。三条粘贴 URI 中一条重复，官方 API 实际输出两个不同节点。Ubuntu 26.04 的 1 GiB 镜像也实际安装 Node.js 和官方 Sub-Store，修正桥接和 API 冷启动就绪检查后，同机 S-UI HTTPS 来源首次与重启后回读均通过。 |
+| 安全续期 | Ubuntu 24.04 将实验 CA 的新证书经新续期流程换入，真实重启 S-UI 后订阅可用；随后提供无效证书，旧有效证书继续服务。此试验未访问公开 ACME。 |
+| ACME 客户端 | 四台分别从原生仓库安装 Certbot、Cloudflare DNS 插件，实际加载 standalone、webroot 和 DNS 插件。各仓库的 Certbot 版本均未达到 IP 证书门槛，因此 IP 申请要另用通过能力检查的可信客户端。 |
+| 未进行的公网验收 | 公开 CA 签发、证书续期计时器对公开 CA 的实际触发、Snap 安装、实际 Cloudflare DNS-01、真实橙云和 Named Tunnel 尚未验收。 |
+
+四系统目前只达到部分兼容。要达成正式完整验收，仍需分别覆盖所有可选组件与维护路径，并取得公网、移动网络及真实客户端证据。
+
+交付脚本通过 Bash 语法、ShellCheck、内嵌 Python 编译与文件完整性校验。
+
+## 前一轮整改回归
+
+| 项目 | 证据 | 结果或边界 |
+| --- | --- | --- |
+| 旧 Debian 安装 | 真机隔离回归 | 原订阅 URL 与管理隔离不变。实际防火墙重载、低权限出口限制和官方备份通过。新增 Trojan 后回读确认原凭据、既有入站和订阅标识未变 |
+| Ubuntu 24.04 / 1 GiB | 官方镜像虚拟机 | 真实 24.04.5、配置内存 1024 MiB、CPU 1 核。自动识别实际 inactive 的 UFW 后，无需停用它。固定 S-UI 安装、中文连续向导、后台一次授权、批量 VLESS WS 与 Trojan、独立可信 HTTPS 订阅通过 |
+| 可选入口失败隔离 | 真机隔离回归 | 首次公开网段读取出现异常，可选 CDN 停止，直连节点和订阅仍在。后续使用公开 API 地址表，从维护菜单对应实现启用 CDN，保持直连和原订阅 URL |
+| CDN 回源 | 真机隔离与合成来源网络 | 实际官方 S-UI 回源 TLS，订阅含 CDN 节点独立域名及端口。第二网络模拟官方范围的地址能连接，范围外地址被拦。没有真实 Cloudflare 账户或公网边缘验证 |
+| Named Tunnel | 源码、逻辑用例 | 独立监听、外部 443、CNAME 规划、严格 SNI 和预配连接器核对。未使用真实 Cloudflare Tunnel 或验证实际边缘流量 |
+| DNS 记录操作 | 合成 API | 验证 A / CNAME 灰橙计划、AAAA 冲突、已存在规则、只读路径、失败回滚新增及业务域名阻断。无真实写入 |
+| Sub-Store 本体和聚合 | 真机隔离回归 | Debian 低权限实际安装固定前后端、写入和读取官方 API 的两条独立来源、合并、真实重名编号、JSON / URI / V2Ray Base64 / ClashMeta 非空。已验证 Node 服务访问本机管理端口被拦、Nginx 可信 HTTPS、精确私密下载及拒绝附加查询和管理路径。更早的官方回环证据还覆盖两个合成远程来源 |
+| 聚合远程格式 | 独立隔离网络 | 从另一个网段实际下载四个可信 HTTPS 端点。纯 URI、Base64 解码相等、Mihomo Provider YAML 容器和 Sub-Store 节点 JSON 均验证。V2Ray Base64 仅代表上游格式，未开 Xray/V2Ray 客户端做连接 |
+| 独立 HTTPS 管理 | 真机隔离回归 | Nginx 和 S-UI 实际启动，未提供外层凭据返回 401，正确凭据进入 S-UI 登录页。第二网段不在白名单，返回 403。原 SSH 隧道配置保持。未开公网 |
+| Trojan 与 NaiveProxy HTTP/2 | 真机隔离转发 | Ubuntu 上从真实 S-UI HTTPS 订阅读出两协议配置，以 Linux sing-box 1.14.5 及系统信任的实验 CA 实际代理到另一网络，正确连接并拒绝错误认证。无需用不安全参数跳过证书验证。公开签发证书和 NaiveProxy 原生客户端未验收 |
+| 默认拒绝 | 真机隔离回归 | Ubuntu 检测实际 SSH 22，试用、应用 nft 且有独立回退定时器。实际重启后新 SSH 会话可连接，S-UI、规则和受信订阅均正常 |
+| BBR 持久化和恢复 | 真机隔离回归 | Ubuntu 实际从 cubic / fq_codel 切换到 BBR / fq，核对独立开机配置文件，恢复原系统参数。真实网络提速未测试 |
+| 部署模式 | 逻辑回归 | 推荐 7 种、全部兼容 8 种，Ubuntu 真实客户端验证新加的 Trojan 以及 Naive HTTP/2 |
+| 外部设备和发布 | 未测试 | 没有真实 Cloudflare DNS/ACME、公网或跨运营商下载、iOS、Android、Xray/V2Ray 客户端、路由器、家庭 Wi-Fi 测试。没有 GitHub 正式发布 |
+
+## 上一候选版基线验收
+
+开发验收记录日期为 2026-11-28。全部运行测试都使用本地临时环境及测试凭据。生产 VPS、实际域名账户、OpenClash 和其他用户设备均不在本轮权限内。
+
+| 项目 | 证据和结论 |
+| --- | --- |
+| Suoha 参考基线 | 本地 SHA-256 `5aac1887a57e3fe8e54d05fe4cba6335ba04dd1fe53955f4409814d4f0077d4a`。原版本未改动 |
+| 上游版本和完整性 | S-UI v1.6.8 amd64 包与 GitHub 官方 SHA-256 `5b093f3835c0fa816b85e750d63305980cfaf8834a5c6bd531d238e96d56c096` 一致。上游关联 sing-box v1.14.4。Sub-Store 后端 2.44.31 发布 JS 与 GitHub 官方 SHA-256 `263e7709692908a87c98736b5bcbc1e9f22c690c51c97b2824474c47f63bd048` 一致 |
+| 许可证和安全公告 | 固定源码的 S-UI 为 GPL-3.0，Sub-Store 后端 AGPL-3.0、前端 GPL-3.0。审查时两个主要仓库暂无正式发布的安全公告。Sub-Store 有公开项目安全风险报告，部署须单独验证访问隔离，暂无公网自动安装。依赖的完整漏洞扫描待补齐 |
+| 官方 Debian 隔离安装 | Debian 13 x86_64、systemd 257，官方指定版本安装程序完成。初始管理员、实际面板和订阅监听、开启系统服务均已验证 |
+| S-UI API | 在官方 Web 登录授权流程创建临时 Token。错误和缺失 Token 被业务层拒绝，认证后读取设置、创建 TLS 和客户端、七种入站、回读关联，批量追加保留了手工 WebSocket 路径。核心及面板重启后复查通过 |
+| 官方 HTTPS 订阅 | 独立 HTTPS 订阅端口使用实验 CA。验证链和域名，错误信任被拒绝，错误秘密标识被拒绝，管理 API 未出现在订阅监听端口。验证 `no-store`、URI/Base64、sing-box JSON、Clash YAML 和基于 User-Agent 识别。新增后旧 URL 包含新入站 |
+| 真实客户端回环 | 用实际 Linux sing-box 1.14.5 和受控目标，VLESS WS、Hysteria2、TUIC、AnyTLS、SS2022、VLESS Reality Vision 实际转发成功，全部实测拒绝错误认证。完整官方 JSON 通过 sing-box 配置检查。官方 YAML 通过 Windows Mihomo 1.19.34 配置检查 |
+| NaiveProxy | 官方入站和分享 URI 实际生成。实际 sing-box 客户端显式加入实验 CA 后，HTTP/2、HTTP/3 均完成代理连接并拒绝错误密码。仅有官方自签公钥参数时 HTTP/2 未连通。NaiveProxy 原生客户端、公网信任链和跨设备待验证，ViaZen 菜单仅开放 HTTP/2 实验选项 |
+| Sub-Store | Windows Node 24 实际运行官方 2.44.31 后端并在回环加载已校验的 2.34.5 官方网页。获取两个合成测试源，创建更新集合，合并独立 URI。JSON、ClashMeta 和 URI 均包含三类对象。未带或已撤销分享凭据被拒绝，未配置的管理路径不可达。真实管理身份认证、来源访问边界和公网隔离待验收 |
+| 真实公网及生产变更 | 未测试 HTTP-01、DNS-01、自动签发续期、实际 Cloudflare 账户/记录、跨运营商、公网端口和手机/路由器。未发布 GitHub |
+
+上游核对入口见 [S-UI 安全政策](https://github.com/alireza0/s-ui/security)、[S-UI 安装包](https://github.com/alireza0/s-ui/releases/expanded_assets/v1.6.8)、[S-UI API](https://github.com/alireza0/s-ui/wiki/API-Documentation)、[Sub-Store 固定安装包](https://github.com/sub-store-org/Sub-Store/releases/expanded_assets/2.44.31) 和 [Sub-Store 安全公告](https://github.com/sub-store-org/Sub-Store/security/advisories)。
+
+## ViaZen 独立入口回归
+
+| 验收 | 实际结果 |
+| --- | --- |
+| 全新 Debian 13 / x86_64 | 1.5 GiB 测试机，实际中文终端安装固定官方组件并启动受保护面板。首次安装期间发现目录权限问题，已在新磁盘复验 |
+| 批量新增与订阅 | 窄伪终端实际输入确认证书并批量创建 5 个常规节点。复查真实 HTTPS、授权失败、证书身份、缓存、客户端关联和三种格式。原组合重跑没有新建节点 |
+| 官方备份和恢复 | 低权限服务的官方 Web 备份端点及 ViaZen 备份通过。使用同版本备份恢复，确认临时 WebSocket 修改回到原值，并复查受信 HTTPS |
+| 系统防护 | 实际 nftables 重载通过，S-UI 运行用户对私有回环目的的主动访问被拒绝。隔离机重启后从第二网络可访问 HTTPS 订阅，管理端口无法连接。云防火墙和公网未测试 |
+| 证书更新 | 使用验证环境测试 CA 触发续期钩子并实际重启校验，合法新证书换入，无效证书被拒绝并保留活动证书。Certbot 在线挑战、计时触发和生产 CA 尚未部署 |
+| 本地交互 | Bash 语法及内嵌 Python 编译通过，中文窄伪终端经过真实回归。FinalShell、手机、不同公网线路、Ubuntu 和低于 1.5 GiB 的实际部署仍待验证 |
+
+上一轮记录对应灰云开发候选版。整改后的新增证据见本文件首节，生产与公网边界仍需单独验收。
