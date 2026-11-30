@@ -1,4 +1,51 @@
-# ViaZen VPS Setup V1.0 验收记录
+# ViaZen VPS Setup 验收记录
+
+## 2026-11-30 · V1.1.0 发布定向验收
+
+- 复用 Ubuntu 26.04 隔离机与正式 Sub-Store。默认密码模式使用实验 CA 签发的 IP SAN，第二来源持有效密码访问成功。网页和管理 API 拒绝未认证请求，异源写入被拒，同源 API 写入后从官方数据读回并清理。并发未认证请求实际触发 HTTP 429。
+- 严格模式使用实验 DNS SAN，第二来源持有效密码仍被拒。检测到已应用的 nftables 规则。两种模式均通过实际 Nginx 重载与关闭复验，回环 API 继续由官方服务提供。
+- 向导采用本地模拟验证三种选择、端口冲突、仅为指定名称生成灰云 A 记录、无域名路径不调用 DNS，以及证书步骤失败后的续接。没有实际调用 Cloudflare。真实公网浏览器、公开 CA 与续期继续列为实机验收。
+
+## 2026-11-30 · V1.1.0 冻结版定向检查
+
+- Bash 语法、ShellCheck、内嵌 Python 编译及 README 固定版命令的内外两层 Bash 语法通过。启动命令仅做语法检查。
+- 用脚本化输入验证推荐、轻量、完整和自定义方案的默认与自选路径。高级无证书模式可仅选 SS2022 并保留选择数量，拒绝不兼容的 HY2；模拟部分节点完成后，从菜单续接原协议计划，未提前要求签发证书。这些是选择与续接逻辑回归。
+- 既有 Ubuntu 26.04 隔离机使用测试 CA 和固定官方 Sub-Store，分别验证独立灰云域名和公网 IP 配置的 DNS SAN、IP SAN、Nginx 实际 TLS、官方页面和管理 API。域名由隔离机的本地解析模拟。未认证及错误密码请求返回 401，未授权来源与异源写入返回 403。认证后的同源请求通过官方 API 新增测试来源，并从官方数据回读后清理。检查已应用的 nftables 规则，同步验证 Nginx 重载及关闭管理入口后回环 API 保留。
+- 浏览器手动流程、真实公网可达性、公开 CA 首签和续期、真实 Cloudflare 及客户端设备仍待授权验收。未重跑四系统全量矩阵。下列较早记录按各自版本保留。
+
+## 2026-11-30 · 官方 S-UI 1.6.9 上游回归
+
+- GitHub 发行资产与官方 SHA256SUMS 的 Linux amd64 值一致。实际解包后验证 S-UI 1.6.9、内置 sing-box 1.14.6。Debian 13 隔离机从 S-UI 1.6.8 迁移，已有节点 ID、客户端关联、私密订阅 URL 和 ViaZen 状态字节保持一致。回退旧程序及数据库后官方 HTTPS API 仍可认证，随后验证带固定包路径的交互式升级回到中文菜单。
+- 实际 S-UI HTTPS 认证 API 返回前端使用的公共订阅基址及官方单节点 URI。用合成 User-Agent 读取 Shadowrocket 默认 Base64、Clash Verge YAML、sing-box JSON 和显式 Happ 输出。样本均为 HTTP 200、无重定向、Content-Type 为 text/plain，并包含 no-store；验证了解码与实际配置字段。固定前端源码能确认点击二维码的复制事件及各二维码载荷，浏览器剪贴板实点与手机扫码仍待设备验证。
+- Mihomo 输出保留 WebSocket 小写 Host 对应值及自定义头。Linux sing-box 1.14.5 使用实际订阅生成的 WebSocket、NaiveProxy、AnyTLS 出站配置，分别通过核心校验并向独立隔离网络实际转发。测试日志及终端仅记录结果。
+- 模拟签发后的真实证书写入和 S-UI 服务重启通过。HTTPS 后台提供了新测试证书，认证 API 和原有订阅继续工作。公开 CA 和周期续期仍待公网验收。
+- 核对 Open-Box 官方客户端说明及发行记录。独立 App 的官方路径使用路由器面板的专用配置和配对码，未用真实 Android、桌面 App 或路由器做导入测试。当前证据无法归因用户实机的四种导入失败。
+
+官方资料见 [S-UI 发布](https://github.com/alireza0/s-ui/releases/tag/v1.6.9)、[资产校验](https://github.com/alireza0/s-ui/releases/expanded_assets/v1.6.9)、[固定前端](https://github.com/alireza0/s-ui-frontend/blob/ca50f6959b2c361ed382e15734622d670bee5093/src/layouts/modals/QrCode.vue)、[Open-Box 客户端](https://github.com/liandu2024/Open-Box#客户端)。
+
+## 2026-11-30 · V1.1.0 最终定向验收
+
+- 复用两台 Debian 13 隔离机，分别验证独立域名和独立 IP SAN 原生管理。启用阶段验证官方 HTTPS 和未授权 API 拒绝。正确密码进入、错误密码拒绝；从合成直连来源故意连续输错 10 次后，该来源的正确密码仍被临时拒绝，更改转发地址头无影响，另一来源仍能登录。域名切换期间原 HTTPS 订阅可读。两机均实际切回回环，新旧节点计划一致。
+- 独立原生 IP 后台续期以测试 CA 和离线签发替身驱动。S-UI 实际重启并提供新的测试证书，维护 API 继续通过可信 HTTPS 验证和认证。
+- 协议选择测试覆盖默认七种、完整十种、多个节点、无域名不输入 Cloudflare Token、未选 Reality 不询问目标。官方 API 回归中，新增 Reality 因所选目标不能解析而保留为未完成；同计划的 VLESS WebSocket 成功新增并出现在 HTTPS 订阅，旧入站 ID 全部保留。
+- Snell 定向回看固定版官方转换分支。ClashMeta 生成器跳过 Snell，URI 导出也缺少对应分支。前一轮已有实际入站监听和 JSON 条目，缺少可交付的官方订阅和客户端连接证据，此轮结束该项接入。[固定版官方 ClashMeta 转换](https://github.com/alireza0/s-ui/blob/v1.6.8/sub/clashService.go) · [固定版官方链接生成](https://github.com/alireza0/s-ui/blob/v1.6.8/util/genLink.go)
+- 四系统历史测试继续继承。本轮公网待测包括真实 CA 签发与周期续期、实际 Cloudflare/CDN/Tunnel、云安全组及 Shadowrocket UDP。
+
+## 2026-11-30 · V1.1 定向检查
+
+- 智能七节点新机集成验收使用同一官方 Debian 13 基础镜像的新隔离盘。合成 DNS、授权的隔离 Reality 目标及测试 CA 下，从空白安装完成官方 S-UI、回环授权、服务重启、七入站与 HTTPS 订阅。官方 API 回读七入站，HTTPS JSON 包含七节点，Reality 使用 Vision。拒绝确认默认拒绝后，待处理防护仍可从菜单继续。既有 Reality 数据转发证据沿用。
+- 在既有 Debian 隔离机验证 HTTPS 后台。便捷模式使用可信 IP SAN 和既有原生证书，非白名单来源无外层密码返回 401、输入外层密码到达登录页、连续登录请求出现 429、直接 Token API 返回 404，Nginx 重载成功。严格模式在关闭原生 HTTPS 订阅的测试状态下使用独立可信 IP 证书，非白名单来源持有效外层凭据仍返回 403。
+- 同机定向增加 Trojan WebSocket 与 VLESS Reality gRPC。官方 API 创建后读到实际 HTTPS JSON，Linux sing-box 1.14.5 校验配置并经两节点分别访问隔离网络。Snell v5 试验实际创建并监听，官方 JSON 有节点，Clash/Mihomo 节点输出检查未通过，暂未纳入正式脚本。
+- 从缺少 Nginx 的 Debian 13 测试环境按需安装系统 Nginx，默认站点保持关闭，域名 HTTPS 管理独立服务通过 TLS 验证。官方数据库连续备份命中相同字节及状态，复用已有备份路径。
+- 本地隔离机的 V1.0 系列维护入口经交互式驱动升级，已读回原 HTTPS 订阅并用真实终端进入 11 组中文菜单。升级前后应用状态文件、nftables 配置和证书字节一致。
+- 智能附加入口的分阶段调用和 Token 复用通过替身测试。已完成项不会再次创建，Sub-Store、Fail2ban 和默认拒绝未完成时保留计划。未调用实际 Cloudflare、Named Tunnel 或公开 CA。
+- HY2 可选带宽使用实际官方 API 创建并回读。服务器填写上行 80、下行 10 Mbps 时，订阅客户端实际返回上行 10、下行 80 Mbps。既有默认自适应节点继续保留。
+
+- Debian 13 复用既有隔离机和官方组件。先更新过期门槛内的合成证书，再用官方 S-UI API 新建一个 Reality 入站，验证原入站 ID 保留、真实受信 HTTPS 订阅回读、新 Reality 握手及经客户端向隔离网络实际转发。
+- 同机验证现有 HTTPS 订阅可读、错误凭据拒绝、两种 IP 链接可读取及运行中节点与 nftables 同步。模拟测试覆盖空规则与实际规则的分类、Cloudflare 拒绝后重试、编号冲突、端口冲突及升级入口的重复执行。
+- 使用新接入的 S-UI 官方回环会话复测一次 Reality 追加及真实业务转发。无需人工 Token，既有入站 ID 保留。完整智能初装的首次 S-UI 重启、生产签发和全部七节点仍需走一次完整流程。
+- HY2/TUIC 新增本机检查可输出 UDP 监听、订阅配置中的 TLS 名和认证字段是否齐全，不打印认证值。真实云安全组、Shadowrocket UDP 握手/测速以及 NaiveProxy 的实机延迟暂无新证据。
+- 各系统上一版未受影响的历史测试继续保留。V1.1 没有重跑四系统全量，也没有执行真实 VPS 安装或公开发布。
 
 ## 2026-11-29 冻结前定向验收
 

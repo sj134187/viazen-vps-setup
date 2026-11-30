@@ -1,4 +1,33 @@
-# ViaZen VPS Setup V1.0 最终需求对照
+# ViaZen VPS Setup V1.1.0 最终需求对照
+
+## V1.1.0 冻结前定向整改
+
+| 项目 | 状态 | 说明 |
+| --- | --- | --- |
+| Sub-Store 网页后台 | 已实现，公网待验收 | **05 → 10** 可选启用，使用可信 TLS、独立认证、跨站防护和限速。来源白名单可选，智能部署可同步配置。具体本地结果见测试记录。已有外部 Sub-Store 仍可通过 SSH 管理 |
+| 旧部署入口协议选择 | 已实现 | 推荐、轻量、完整和自定义共用协议选择。无证书 IP 轻量仅列出 Reality 和 SS2022，允许任选 |
+| 发布 | 固定版本 v1.1.0 | GitHub Release 提供冻结资产及 SHA-256。公网 CA、真实 Cloudflare、手机及家庭网络待授权验证 |
+
+## V1.1 上游和客户端补充
+
+新装固定官方 S-UI 1.6.9 与其内置 sing-box 1.14.6。已有 1.6.8 通过受控迁移和冷快照回退。S-UI「客户端 → 二维码」的订阅及链接页覆盖浏览器复制、扫码及管理客户端。Mihomo 完整 YAML 与 Proxy Provider、sing-box 完整 JSON 与节点列表分别标明；聚合沿用可选 Sub-Store。Open-Box App 的官方导入使用 Open-Box 配对载荷，直接导入 ViaZen 普通订阅以及手机实机均待独立验收。原十种服务器组合和历史 13+1 限制继续保留。[官方发布](https://github.com/alireza0/s-ui/releases/tag/v1.6.9) · [官方二维码窗口](https://github.com/alireza0/s-ui-frontend/blob/ca50f6959b2c361ed382e15734622d670bee5093/src/layouts/modals/QrCode.vue) · [Open-Box 官方客户端说明](https://github.com/liandu2024/Open-Box#客户端)
+
+## V1.1 历史协议范围核对
+
+Suoha Enhanced 的实际 `PROTOCOLS` 表有 13 项，README 另记录待安全接入的 Brook。以下以可核对的原表为准。Quick Tunnel 在旧版属于临时诊断功能，XHTTP 在旧版仅保留为停用项。
+
+| 原项目 | ViaZen 当前状态 | 单核心及客户端边界 |
+| --- | --- | --- |
+| Hysteria2、TUIC v5 | 已有官方 API、远程订阅及隔离连接证据 | Shadowrocket 实机 UDP 与测速待验 |
+| VLESS Reality Vision | 已有官方 API 与订阅，本轮针对追加和 TLS 目标检查复测 | 当前固定核心使用 VLESS + TCP |
+| AnyTLS、NaiveProxy HTTP/2、Shadowsocks 2022、VLESS WebSocket + TLS | 已有官方 API、远程订阅和隔离连接证据 | NaiveProxy 此前以域名方案验证 |
+| VLESS Reality gRPC | 完整域名模式已接入 | 隔离机通过官方 API、实际 HTTPS 配置和 sing-box 实连。gRPC 配置不使用 Vision 流控 |
+| Trojan WebSocket + TLS | 完整域名模式已接入 | 隔离机通过官方 API、实际 HTTPS 配置和 sing-box 实连。保留 Trojan TCP + TLS |
+| Snell | 固定上游限制，结束本轮接入 | 本地试验可创建并监听，sing-box 形态 JSON 有条目。固定版 ClashMeta 转换与 URI 导出缺少 Snell 分支，缺少交付用官方订阅和客户端实连证据 |
+| Juicity、Mieru、Sudoku | 暂缓 | 历史版本使用各自的独立服务器组件；当前固定核心及 S-UI API 未取得相应支持证据 |
+| Brook | 暂缓 | 历史额外项目，现有固定核心与 S-UI 组合无支持证据；旧版还记录了凭据入进程参数风险 |
+
+当前完整模式有十种域名组合，包括额外的 Trojan TCP + TLS。上表暂缓项目仍保留在需求里。[sing-box VLESS](https://sing-box.sagernet.org/configuration/inbound/vless/) · [当前固定 S-UI 项目](https://github.com/alireza0/s-ui/tree/v1.6.9)
 
 ## 冻结前 39 节状态（2026-11-29）
 
