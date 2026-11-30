@@ -1,4 +1,40 @@
-# ViaZen VPS Setup V1.1.0 最终需求对照
+# ViaZen VPS Setup 需求对照
+
+## V1.1.1 专项
+
+### 新装复验及原始 18 项
+
+| 项 | 验收状态 |
+| --- | --- |
+| 1 · S-UI 证书权限 | 已修复，继承服务账号读证书及私钥隔离测试 |
+| 2 · Sub-Store 进程身份 | 已修复，继承真实 MainPID／回环 API 与 MainThread 变体 |
+| 3 · CDN DNS | 已修复公共递归交叉核对和已验证地址连接；真实 Cloudflare 待验 |
+| 4 · DNS 等待重试 | 新装灰云有界重查与断点续接，定向用例通过；真实传播待验 |
+| 5 · v2rayNG 普通订阅 | 官方 HTTPS 正文和字段通过检查；Android 导入失败仍待复现 |
+| 6 · Reality `-1ms` | 官方面板参数及隔离核心握手证据单独记录；用户端延迟 URL 与实际访问待验 |
+| 7 · 十种协议参数 | 干净 Debian 13 在实际菜单自动创建，十种均通过受信隔离 HTTPS 转发。详见 [TEST_RESULTS.md](TEST_RESULTS.md) |
+| 8 · 手动与自动对照 | 继承独立填写字段的 VLESS WS 样本、官方导出及隔离转发 |
+| 9 · Open-Box | 官方专用配对路径已核对，sing-box 与 Mihomo 的目标 App 导入待验 |
+| 10 · sing-box / Happ 网页复制 | JSON 二维码有复制；Happ 链接可用网页复制普通订阅后指定格式；设备刷新待验 |
+| 11 · 网页订阅分享 | 固定 S-UI／Sub-Store 前端原生入口已核对；剪贴板和扫码待实机 |
+| 12 · Reality 授权候选 | 继承受授权名单、预检和推荐检查 |
+| 13 · 实时进度 | 创建、回读、监听、参数检查及连接待测分别输出 |
+| 14 · 官方 API 错误 | 继承 HTTP 状态、操作与官方安全片段检查 |
+| 15 · 部署状态 | 完整模式复用自动授权，附加任务不消失，证书失败保留未完成节点 |
+| 16 · Reality `域名:443` | 兼容并规范化；新装实际输入结果见测试记录 |
+| 17 · Token 同会话复用 | 完整模式把 DNS Token 传至可选入口；不写入向导状态；真实 Cloudflare 待验 |
+| 18 · 过时菜单文字 | 新装入口、V1.1.1 和历史 GitHub 版本已分开说明 |
+
+最终遗留问题已增加有边界的字段检查。正文可解码、参数对应、设备导入及实际连接是四种独立结论。现有部署从 **07 → 3** 只读诊断，修正仍通过官方 S-UI 按获准对象执行。网页复制、扫码与客户端导入见 README；生产与设备状态见集中清单。
+
+| 项目 | 实现与证据 |
+| --- | --- |
+| 官方手工流程对照 | 面板先建 TLS，再配置入站、`addrs` 和关联客户端。ViaZen 走同一官方 API，S-UI 的 `FillOutJson` 生成客户端出站。普通 TLS 和 Reality 使用独立模板；SS2022 使用独立算法与密钥结构。TCP Reality 用 Vision，S-UI 对 WS/gRPC 清除该 Flow。沿用现有 HY2/TUIC UDP、AnyTLS 默认 Padding、Trojan、Naive HTTP/2。保持原十种域名组合 |
+| 订阅格式 | 官方 URI/Base64、`format=json`、`format=clash`、`format=happ` 保留。Mihomo Provider、纯 URI 与兼容转换使用现有 Sub-Store |
+| 故障恢复 | MainPID＋回环 API、证书目录防错、公共 DNS 交叉判断和批次级备份已改。没有改变既有防火墙准入、用户密钥、Token 或默认协议 |
+| 尚待实机 | v2rayNG 的 `-1ms`、真实 Android 导入／连接、Open-Box sing-box 与 Mihomo 专用导入、Happ 实机、真实橙云和公开证书续期 |
+
+[S-UI 配置对象](https://github.com/alireza0/s-ui/wiki/Configuration-Objects) · [固定版入站服务](https://github.com/alireza0/s-ui/blob/v1.6.9/service/inbounds.go) · [官方订阅](https://github.com/alireza0/s-ui/wiki/Subscription-Service) · [Open-Box 客户端](https://github.com/liandu2024/Open-Box#客户端)
 
 ## V1.1.0 冻结前定向整改
 

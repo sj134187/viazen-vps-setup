@@ -1,5 +1,39 @@
 # ViaZen VPS Setup 验收记录
 
+## V1.1.1 干净 Debian 13 新装验收
+
+- **环境与入口**：现有 Debian 13.8 x86_64 基础镜像的全新 QEMU 写入层，1 vCPU／1 GiB。镜像与留存官方 SHA-512 相符。测试开始前没有 ViaZen 状态或 S-UI。通过真实 `bash viazen.sh` → **01 → 完整或高级自定义 → 灰云直连 → 全部兼容**。使用固定 S-UI 安装缓存、隔离 DNS、导入测试 CA 证书和官方 apt 软件源。安装依赖及官方初始化后，测试驱动漏答首个端口提示，随后通过同一脚本菜单 01 从原状态续接。过程没有手工改动面板配置、创建节点或重新安装。
+- **初始化与全局配置**：S-UI 1.6.9／sing-box 1.14.6 自动启动并通过回环初始账号进入官方 API。面板与生成的核心配置一致：一个 Direct 出站，默认出口未显式设置，Endpoint／服务为空，原有 sniff 和 hijack-dns，空的显式 DNS 服务器和规则，未强制网卡。通过客户端访问受控 HTTPS 域名，并在 WS 代理上得到真实 TCP DNS 查询响应。保留官方默认配置。
+- **节点和安全**：24401–24410 共十个启用入站。一个启用用户关联全部入站；两个 TLS 模板的引用数分别为 7 和 2，SS2022 无 TLS 引用。核对入站回读、证书、身份、TLS／Reality、WS/gRPC、公布地址、节点监听及已加载的 nftables。两个 Reality 组合均在实际提示中使用授权测试目标的 `域名:443` 输入。
+- **逐节点连接**：同机独立网络命名空间使用现有 Linux sing-box 1.14.5，逐个读取官方远程 JSON 对应出站并实际访问受控 HTTPS。Hysteria2、TUIC、Reality Vision、AnyTLS、Naive HTTP/2、SS2022、VLESS WS、Trojan TCP、Trojan WS、Reality gRPC 均通过。验证采用真实 TLS 和认证，未测公网速度。
+- **订阅**：通过受信 HTTPS 读取并检查普通 URI/Base64、Mihomo YAML、完整 sing-box JSON 和 Happ。完整 JSON 通过 Linux sing-box 配置检查。Sub-Store 的多来源、Mihomo Provider、私密集合和安全隔离沿用有效历史证据。
+- **可用附加入口**：在同一隔离机通过 **04 → 3** 启用独立域名原生 HTTPS 管理。可信证书、未授权 API 拒绝及回环管理员认证通过，原十节点、用户和订阅 URL 均保持。已安装脚本与本地冻结候选逐字节一致。
+- **失败续接**：独立定向用例覆盖 DNS 首次不匹配后恢复、达到等待上限、共享证书暂停且已选节点保留，以及完整向导附加入口失败后原直连可用并确能续接。未写入真实 DNS。
+
+真实 Cloudflare CDN／Tunnel、公开 CA 签发及续期、生产 Sub-Store、v2rayNG／Open-Box／Happ 的具体设备导入和外网实测仍待验收。
+
+## 2026-11-30 · V1.1.1 遗留问题定向验收
+
+- 复用既有 Debian 13／S-UI 1.6.9 隔离机，只读核对 11 个受管入站的 TLS、认证、传输、公布地址与官方 URI 及 sing-box JSON。实际可信 HTTPS 返回 12 条合法 URI，8 条使用 v2rayNG 常见候选类型。历史 Snell 实验入站明确标记为范围外。
+- 在内存修改已读入的 Reality 模板或导出值。错误公钥、Short ID、跳过证书验证及导出 UUID 不匹配均被拒。实际模板通过 OpenSSL X25519 公私配对检查。没有写入面板。
+- 使用同一受信隔离 HTTPS 端点验证读取完整订阅正文。测试样本也覆盖无效 VLESS、空正文、坏端口、缺少认证、HTML、JSON、缓存命中和超限正文，均拒绝。
+- 复用独立手工填写字段并提交官方 API 的既有 VLESS WS 样本及其实际 Mihomo 输出。对照 TLS 模板引用、UUID、用户关联、WS 路径及公布地址；确认 WS 无 Vision，监听地址与公布地址可独立。样本的原生输出和隔离客户端转发沿用历史证据。此处没有重新用浏览器手建节点或重跑连接。
+- 固定前端核对 S-UI 普通／Clash／JSON 复制、扫码专用载荷，以及 Sub-Store 来源及分享复制。API 样本通过 HTTP 403、HTTP 200 业务失败和敏感字段屏蔽检查。候选测试覆盖域名、端口 443、多选及具体失败原因；未探测真实 Reality 目标。
+- 生产 VPS、Cloudflare、网页剪贴板与用户端导入、连接、测速均待实机验收。
+
+## 2026-11-30 · V1.1.1 定向验收
+
+| 项目 | 结果和证据 |
+| --- | --- |
+| S-UI 原生参数 | Debian 13 既有 S-UI 1.6.9／sing-box 1.14.6 隔离机，用官方 API 回读 VLESS 的 `tls_id`、`addrs` 及 S-UI 生成的 `out_json`。未新建节点 |
+| v2rayNG、sing-box、Happ | 同机实际受信 HTTPS。v2rayNG User-Agent 收到 12 条 URI，其中 8 条使用常见类型；显式 sing-box JSON 有出站，Happ 正文可 Base64 解码。无新手机导入、实际代理或延迟证据（L4） |
+| Sub-Store | Ubuntu 26.04 官方服务的 systemd PID、回环监听和实际 API 通过。保持实际 PID 和 API、仅在检查输入替换显示名为 MainThread 后仍通过 |
+| 证书访问 | Ubuntu 26.04 的专用临时证书目录从 0700 修正为 0750，文件为 0640；实际 S-UI 服务用户可读，其他测试用户对私钥不可读 |
+| 橙云 DNS | 定向模拟本机滞后、公共结果成功及公共结果分歧。实际隔离 HTTPS 验证固定连接地址时仍按域名校验 TLS。未调用真实 Cloudflare DNS 或公网边缘 |
+| 交互与备份 | 脚本化检查通过，覆盖域名输入、混合 URI 解析、拒绝 HTML/JSON、单协议失败后继续其他已选协议以及一次批次备份 |
+
+继承下方同配置路径的历史实连证据。包括 Reality Vision、Reality gRPC、VLESS WS、Trojan TCP/WS、HY2、TUIC、AnyTLS、SS2022 与 Naive HTTP/2 的代表性隔离转发。未重跑四系统矩阵。本轮没有重现生产 VPS 的 v2rayNG `-1ms` 或 Open-Box 导入故障。
+
 ## 2026-11-30 · V1.1.0 发布定向验收
 
 - 复用 Ubuntu 26.04 隔离机与正式 Sub-Store。默认密码模式使用实验 CA 签发的 IP SAN，第二来源持有效密码访问成功。网页和管理 API 拒绝未认证请求，异源写入被拒，同源 API 写入后从官方数据读回并清理。并发未认证请求实际触发 HTTP 429。

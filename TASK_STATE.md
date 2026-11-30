@@ -1,4 +1,18 @@
-# ViaZen VPS Setup V1.1.0 续接状态
+# ViaZen VPS Setup 续接状态
+
+## V1.1.1 本地候选与断点
+
+- 新装复验基线脚本 SHA-256 为 `24496191702da6f557b81020b092f211f26214a541f9574abfe3b94e8e1d0f6d`。本轮改动集中在 `wizard`、`batch`、`deploy_selected` 与 `verify_direct_dns`，修复完整向导首次授权、证书失败时重复尝试、DNS 等待及附加入口续接。没有改动 S-UI 官方全局默认项。
+- 干净 Debian 13.8 通过真实入口初始化并在原状态续接，十个节点通过公开配置字段、实际监听、官方订阅和隔离 HTTPS 逐节点转发。实际核心配置及 DNS 查询结果见 TEST_RESULTS。后续按 README 在用户授权的 VPS、Cloudflare 和终端实机进行外部验收；本轮没有发布 GitHub 或修改生产系统。
+
+- 遗留问题和原部署截图要求已定向并入。起点 SHA-256 `5a6750ca7af622d8f57af12e1841721d5f312bc23e8677051061a2ce06bdafc4`。本轮完成共享订阅检查、受管入站参数对照、只读诊断、Reality 授权候选推荐、API 脱敏及进度分层。状态格式保持 `VERSION=1.0`，不发布。
+- 独立 VLESS WS 手工字段样本、官方导出与既有连接证据已复用。S-UI 和 Sub-Store 网页原生复制能力按固定前端核对，实际点击剪贴板和扫码仍待实机。下一步仅按 README 的集中实机清单采集故障证据。生产修改需先列对象、字段和影响范围，再取得授权。
+
+- 起点为公开 V1.1.0，脚本 SHA-256 `83342267b26fcf46cf33cb09bef7ce9b30ef94a4fddc7ba546d9147b971bb7ee`。本轮只修改本地文件及既有隔离机。未登录生产 VPS、未写 Cloudflare 或路由器、未发布 GitHub。
+- 已完成并验证 `substore_health`（MainPID／回环／官方 API）、`copy_tls` 和 `verify_sui_tls_access`（项目目录及服务权限）、`verify_edge_dns` 和 `check_public_subscription`（本地与公共结果、TLS 固定地址）、`check_v2rayng_subscription`（真实官方 HTTP 正文）及 `deploy_selected` 的单批次备份。
+- S-UI v1.6.9 固定源码的 `service/inbounds.go` 与 `util/genLink.go` 说明官方填充出站、TCP Vision 及 WS/gRPC 的 Flow 处理。定向回读通过。对照了可访问的科技小露、kjfx 和 Redman 页面；两条阿飞网络及 Chris 页面未能读到，未观看视频。参数依据使用官方源码和实际隔离输出。
+- **集中实机验收与疑难项**：若 v2rayNG 仍显示 `-1ms`，记录具体 App／内核、同一节点脱敏 URI 参数、服务器握手日志和所用延迟 URL；区分成功导入、代理业务连接、URL 延迟。当前官方 URI 和历史 sing-box 转发不足以解释用户实机异常。Open-Box 官方说明覆盖专用配对，独立版本实际 sing-box／Mihomo 入口和报错尚未采集。拿到这些证据后，仍无法解释的 Reality 握手、Open-Box 直导问题才集中交给 High。既有用例、镜像与证书证据可直接复用。
+- 当前可对通过预检的健康 S-UI 1.6.9 安装做维护入口试装。升级回退和后续公网 Cloudflare、公开 CA、用户设备验收见 README。
 
 ## V1.1.0 冻结及发布
 

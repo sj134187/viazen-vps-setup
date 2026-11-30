@@ -1,6 +1,56 @@
-# ViaZen VPS Setup V1.1.0
+# ViaZen VPS Setup V1.1.1
 
-## V1.1.0 安装与升级
+## V1.1.1 预发布版（v1.1.1-rc.1）
+
+在交互式 SSH 终端粘贴命令。安装与升级均通过公开 HTTPS 固定下载，并校验已验收的脚本 SHA-256。[预发布页](https://github.com/sj134187/viazen-vps-setup/releases/tag/v1.1.1-rc.1)
+
+**全新 VPS 安装**
+
+```bash
+(r=(); if (( EUID )); then r=(sudo --preserve-env=SSH_CONNECTION); fi; "${r[@]}" bash -euc '[[ -t 0 && -t 1 ]] || { echo "请在交互式 SSH 终端运行" >&2; exit 1; }; missing=0; for bin in python3 curl sha256sum ip ss openssl; do command -v "$bin" >/dev/null || missing=1; done; test -s /etc/ssl/certs/ca-certificates.crt || missing=1; if [ "$missing" = 1 ]; then apt-get update && apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends python3 curl ca-certificates coreutils iproute2 openssl || exit 1; fi; umask 077; d=$(mktemp -d /var/tmp/viazen-v1.1.1-rc.1.XXXXXXXX); cd "$d"; curl -q -fsSL --proto "=https" --proto-redir "=https" https://github.com/sj134187/viazen-vps-setup/releases/download/v1.1.1-rc.1/viazen.sh -o viazen.sh; printf "%s  viazen.sh\n" d8d91b9ae449b7c49eb1ce1fe1b5666c25ab9c8b50fd7da4ea80d93c3f2e325f | sha256sum -c -; exec bash ./viazen.sh "$@"' viazen)
+```
+
+**已有 ViaZen 原地升级**
+
+```bash
+(r=(); if (( EUID )); then r=(sudo --preserve-env=SSH_CONNECTION); fi; "${r[@]}" bash -euc '[[ -t 0 && -t 1 ]] || { echo "请在交互式 SSH 终端运行" >&2; exit 1; }; missing=0; for bin in python3 curl sha256sum ip ss openssl; do command -v "$bin" >/dev/null || missing=1; done; test -s /etc/ssl/certs/ca-certificates.crt || missing=1; if [ "$missing" = 1 ]; then apt-get update && apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends python3 curl ca-certificates coreutils iproute2 openssl || exit 1; fi; umask 077; d=$(mktemp -d /var/tmp/viazen-v1.1.1-rc.1.XXXXXXXX); cd "$d"; curl -q -fsSL --proto "=https" --proto-redir "=https" https://github.com/sj134187/viazen-vps-setup/releases/download/v1.1.1-rc.1/viazen.sh -o viazen.sh; printf "%s  viazen.sh\n" d8d91b9ae449b7c49eb1ce1fe1b5666c25ab9c8b50fd7da4ea80d93c3f2e325f | sha256sum -c -; exec bash ./viazen.sh "$@"' viazen upgrade)
+```
+
+**打开已安装的维护菜单**
+
+```bash
+sudo bash /usr/local/lib/viazen/viazen.sh
+```
+
+已用 root 登录时，维护菜单命令可去掉 `sudo`。使用本地交付时，将八个文件置于同一目录，再执行 `sha256sum -c SHA256SUMS && sudo --preserve-env=SSH_CONNECTION bash viazen.sh`。
+
+进入 **01** 后可选智能部署或完整部署。与历史十种域名组合一致的选择为 **完整或高级自定义 → 灰云直连 → 全部兼容**。平台使用现有 DNS、可信证书和原生订阅，附加入口按选择继续。若准备重装 VPS，请先保存一次必要恢复资料，其中包含域名控制权、证书和续期配置、用户与订阅数据、恢复所需凭据，并在受信位置妥善保存。
+
+在本交付目录校验后运行。现有 S-UI 1.6.9／内置 sing-box 1.14.6 的正常安装可进行维护入口增量试装。待处理批次、原订阅异常或面板服务异常时，先完成检查。升级沿用现有节点、用户、订阅秘密和证书，旧维护入口按内容摘要保存一份。已有故障节点可在 **07 → 3** 只读核对。确认差异后，使用官方 S-UI 定向编辑获准的入站或模板。
+
+```bash
+sha256sum -c SHA256SUMS && sudo --preserve-env=SSH_CONNECTION bash viazen.sh upgrade
+```
+
+从已运行 V1.1.0 且散列与公开冻结版一致的安装回退时，先核对升级输出中的保留文件路径，再执行：
+
+```bash
+sudo install -m 0700 /usr/local/lib/viazen/viazen-83342267b26fcf46cf33cb09bef7ce9b30ef94a4fddc7ba546d9147b971bb7ee.sh /usr/local/lib/viazen/viazen.sh
+```
+
+其他起始版本使用升级输出给出的路径。若曾迁移 S-UI 1.6.8 数据库，使用对应的 `rollback-sui` 检查点。下方历史入口固定在 V1.1.0 或 V1.0.0。试装本预发布版请使用本页顶部的命令。
+
+| 当前问题 | 检查入口与状态 |
+| --- | --- |
+| v2rayNG 普通订阅 | **03 → 6** 分开检查 URI 正文和所识别节点的地址、端口及认证等必要字段。常见类型计数只表示候选。混合订阅可在官方 S-UI 用独立客户端仅关联设备支持的入站，或使用现有 Sub-Store 兼容输出 |
+| Reality 显示 `-1ms` | 用 **03 → 5** 获取官方单节点 URI。只填写获授权目标；接受纯域名、`域名:443` 或无路径 HTTPS 地址。可用逗号输入最多五个候选，脚本只推荐通过 DNS、TLS 1.3 与 HTTP/2 检查的候选。客户端独立验证公网端口、Reality 参数、实际业务访问及延迟 URL |
+| sing-box / Happ 显示 scan only | 从 **03 → 3/4** 复制对应 HTTPS 远程地址。官方扫码载荷是应用专用导入链接 |
+| Open-Box 与自有分流 | Open-Box 独立 App 使用官方路由器面板的配对导入路径；直接接受普通 sing-box JSON 的能力需核对具体设备版本。OpenClash 现有规则体系可使用 **05** 的 `mihomo-provider` 纯节点入口 |
+| Sub-Store / CDN / TLS | **05 → 10** 检查独立 HTTPS 后台。橙云解析不一致时检查公共 DNS，传播后从原入口续接。灰云继续要求源站解析匹配。新写入 S-UI 项目证书前后会核对权限 |
+
+见下方集中实机验收清单。隔离验证范围见 [测试结果](TEST_RESULTS.md)。
+
+## 已发布历史版 V1.1.0
 
 以下本地命令在 V1.1.0 交付目录中执行。通过 [GitHub 固定发行页](https://github.com/sj134187/viazen-vps-setup/releases/tag/v1.1.0) 获取交付包，或使用下方一键命令。缺少基础组件时，可从 Debian 或 Ubuntu 的系统软件源安装 `python3 ca-certificates curl coreutils iproute2 openssl`。
 
@@ -22,6 +72,8 @@ sha256sum -c SHA256SUMS && sudo bash viazen.sh rollback-sui
 1. 用部署结果显示的 HTTPS 地址登录 S-UI，进入**客户端**，选择自己的客户端并打开该行的二维码图标。
 2. 在**订阅**标签点击二维码本身复制。普通订阅、JSON 订阅、Clash 订阅各有独立二维码。**链接**标签中，点击对应节点二维码复制官方单节点 URI。
 3. 底部 `SING-BOX (scan only)` 和 `HAPP (scan only)` 是各自应用的导入二维码。需要文字地址时，点击普通订阅二维码复制，再在链接末尾加 `?format=json` 或 `?format=happ`。已含参数时保留且只指定一个 `format`。只在受信设备复制或保存链接。
+
+sing-box 的 HTTPS 原文也可直接点击 **JSON 订阅二维码**复制。官方 Happ 扫码卡片没有原文复制按钮，可从网页复制普通订阅地址后指定 `?format=happ`。Sub-Store 官方网页的来源及分享列表支持复制相应链接，网页生成的管理区地址可能需要登录。已有 ViaZen 私密公网集合请沿用 **05 → 6** 显示的独立下载链接，管理地址与下载地址分别使用。上述原生入口以固定版前端实现核对，实际浏览器剪贴板和扫码列入实机验收。
 
 | 用途 | 实际输出 |
 | --- | --- |
@@ -54,7 +106,7 @@ sha256sum -c SHA256SUMS && sudo bash viazen.sh rollback-sui
 
 公开 CA、真实 Cloudflare 及客户端实机仍待验收，详见 [需求对照](REQUIREMENTS.md) 和 [续接状态](TASK_STATE.md)。
 
-### GitHub 固定版一键启动
+### 历史 V1.1.0 固定版一键启动
 
 下方命令仅下载 v1.1.0，经冻结版 SHA-256 校验后启动中文菜单。已用 root 登录时去掉开头的 `sudo --preserve-env=SSH_CONNECTION`。已部署用户使用同一验证流程，将末尾的 `exec bash ./viazen.sh` 改成 `exec bash ./viazen.sh upgrade`。
 
@@ -151,9 +203,10 @@ DNS 可手工完成，也可通过 **07 → 1** 预览并只创建明确授权�
 
 ## 获得授权后的实机验收清单
 
-- 新装先校验本地交付，保留第二个 SSH 会话，按所选节点核对实际端口和订阅。升级前核对已有节点、订阅 URL、证书及回退检查点，升级后用原链接刷新。
-- 从授权来源打开 Sub-Store 后台，核验可信证书、登录和官方网页编辑一条临时集合；从其他网络核验无密码请求被拒；严格模式下同时核验非白名单来源不可达。确认原始管理端口未公开。关闭新后台后复验 SSH 与私密聚合链接。
-- 验证公开 CA 的域名和 IP 签发、真实续期和 Nginx 重载。按已选方案验证 Cloudflare CDN／Named Tunnel，使用手机移动网络与家庭 Wi-Fi 测试实际导入及连接。
+- 在现有 VPS 先采集只读信息。保留第二个 SSH 会话，从 **07 → 3** 记录故障入站 ID、TLS 引用、用户关联与订阅差异。需要写入时，先列出改动字段、受影响节点和订阅，再等待单独授权。
+- 在用户设备记录 App、内核版本及脱敏错误。v2rayNG 分开测官方 Reality 单节点、原普通订阅和仅关联已确认支持入站的订阅，记录导入数量、真实代理访问、延迟 URL 和服务端握手结果。Open-Box 分别记录 sing-box 与 Mihomo 专用入口；另外用对应客户端刷新 **03 → 3/4** 的 sing-box、Happ HTTPS 地址。
+- 从公网验证 Sub-Store 生产 HTTPS 的证书、认证、官方页面和私密聚合下载，确认原始管理端口只在回环监听。对真实 Cloudflare CDN 核对 DNS、边缘 HTTPS、WebSocket／订阅正文及私密缓存。涉及公开证书续期时单独记录服务重载。
+- 选同一故障节点分别从家庭 Wi‑Fi 和手机移动网络完成一次实际访问。必要时做一次短时测速，分别记录握手、实际访问和时延结果。日志、URI 和配置截图先去除密码、UUID、订阅路径及其他秘密。
 
 ## 上游与发布边界
 
