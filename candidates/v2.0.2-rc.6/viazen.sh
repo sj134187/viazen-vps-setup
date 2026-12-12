@@ -1,0 +1,11448 @@
+#!/usr/bin/env bash
+# ViaZen V2.0.2 Ultimate
+set -euo pipefail
+umask 077
+command -v python3 >/dev/null || { echo '请先通过系统软件源安装 Python 3.11 或更高版本。' >&2; exit 1; }
+unset VIAZEN_TTY
+if [[ -t 0 && -t 1 ]]; then
+    exec 3<&0
+    export VIAZEN_TTY=3
+fi
+exec python3 - "$0" "$@" <<'PY'
+import base64
+from collections import Counter
+import contextlib
+import fcntl
+import getpass
+import hashlib
+import hmac
+import http.cookiejar
+import http.client
+import http.server
+import ipaddress
+import json
+import os
+import platform
+import pwd
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import socket
+import sqlite3
+import ssl
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import termios
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+VERSION = "1.0"
+RELEASE = "2.0.2"
+CDN_PORTS = (2053, 2083, 2087, 2096, 8443)
+ENTRY_NAMES = {"direct": "直连", "domain": "新增灰云域名", "cdn": "Cloudflare CDN", "tunnel": "Cloudflare Named Tunnel"}
+SUI_VERSION = "1.6.9"
+CORE_VERSION = "1.14.6"
+OLD_SUI = ("1.6.8","1.14.4")
+SUI_SHA256 = "a9c54c4b2f31c827150e712b4a1c54ebae5d2c50b072260c66a9b0ac436957bd"
+SUI_URL = "https://github.com/alireza0/s-ui/releases/download/v1.6.9/s-ui-linux-amd64.tar.gz"
+BASE = Path("/etc/viazen")
+STATE = BASE / "state.json"
+WIZARD_PLAN = BASE / "install-plan.json"
+FEDSTATE = BASE / "federation.json"
+FED_LOCK = BASE / "federation.lock"
+FED_INVITE_PENDING = BASE / "pending-fed-invite"
+FED_SERVICE = "viazen-federation.service"
+FED_MAX_BODY = 256 * 1024
+FED_SKEW_SECONDS = 120
+FED_NONCE_TTL = 300
+FED_INVITE_TTL = 1800
+FED_SYNC_INTERVAL = 60
+FED_ALLOW_LOOPBACK = False
+FED_SSL_CONTEXT = None
+DB = Path("/var/lib/viazen-sui")
+CERTS = Path("/etc/viazen-tls")
+ACME = BASE / "acme"
+BIN = Path("/usr/local/s-ui/sui")
+SCRIPT = Path("/usr/local/lib/viazen/viazen.sh")
+GUARD = BASE / "firewall.nft"
+UNITS = Path("/etc/systemd/system")
+GUARD_UNIT = UNITS / "viazen-guard.service"
+LOCK_FILE = Path("/run/lock/viazen.lock")
+TRIAL_STATE = Path("/run/viazen-firewall-trial.json")
+TRIAL_RULES = Path("/run/viazen-firewall-rescue.nft")
+SUI_UNIT = UNITS / "s-ui.service"
+SUI_OVERRIDE = UNITS / "s-ui.service.d/60-viazen.conf"
+ACCOUNT = "viazen-sui"
+NAMES = {
+    "hy2": ("Hysteria2", "hysteria2", "udp"),
+    "tuic": ("TUIC v5", "tuic", "udp"),
+    "reality": ("VLESS TCP + REALITY + XTLS-Vision", "vless", "tcp"),
+    "tls-vision": ("VLESS TCP + TLS + XTLS-Vision", "vless", "tcp"),
+    "anytls": ("AnyTLS", "anytls", "tcp"),
+    "naive": ("NaiveProxy HTTP/2", "naive", "tcp"),
+    "ss2022": ("Shadowsocks 2022", "shadowsocks", "both"),
+    "ws": ("VLESS WebSocket + TLS", "vless", "tcp"),
+    "trojan": ("Trojan TCP + TLS", "trojan", "tcp"),
+    "reality-grpc": ("VLESS gRPC + REALITY", "vless", "tcp"),
+    "vless-grpc": ("VLESS gRPC + TLS", "vless", "tcp"),
+    "trojan-ws": ("Trojan WebSocket + TLS", "trojan", "tcp"),
+}
+LIGHT = ("hy2", "tuic", "reality")
+LOCAL_TESTED = ("hy2", "tuic", "reality", "anytls", "naive", "ss2022", "ws")
+ALL_COMPATIBLE = (*LOCAL_TESTED, "trojan", "trojan-ws", "reality-grpc", "tls-vision", "vless-grpc")
+IP_CANDIDATES = ("ss2022", "reality", "ws", "trojan", "hy2", "tuic", "anytls", "tls-vision")
+SMART_DOMAIN = ("reality", "tls-vision", "hy2", "anytls", "naive")
+SMART_IP = ("reality", "hy2")
+IP_LIGHT = ("reality", "ss2022")
+REALITY_CANDIDATES = (
+    "aws.amazon.com", "curl.se", "images.nvidia.com", "openssl-library.org", "ubuntu.com",
+    "vs.aws.amazon.com", "www.amazon.com", "www.amd.com", "www.apache.org", "www.apple.com",
+    "www.debian.org", "www.freebsd.org", "www.gnu.org", "www.icloud.com", "www.intel.com",
+    "www.kernel.org", "www.mozilla.org", "www.nvidia.com", "www.oracle.com", "www.postgresql.org",
+    "www.python.org", "www.sony.com", "www.tesla.com", "www.xbox.com", "xp.apple.com",
+)
+REALITY_SNAPSHOT_DATE = "2026-12-10"
+REALITY_SOURCE = "https://raw.githubusercontent.com/afeinet/sni-test/main/sni.sh"
+REALITY_CACHE_TTL = 24 * 60 * 60
+REALITY_SOURCE_LIMIT = 64 * 1024
+PROTOCOL_USAGE = {
+    "reality": ("主力日常", "用于日常办公和网页浏览，无需自有域名证书。"),
+    "tls-vision": ("主力备用", "使用受信证书直连自有域名，适合支持 Vision 的客户端。"),
+    "hy2": ("大流量下载", "视频或大文件下载时可尝试，需客户端和 UDP 网络支持。"),
+    "anytls": ("直连备用", "主力连接异常时可尝试，需客户端支持 AnyTLS。"),
+    "naive": ("备用协议", "基于 HTTP/2 的补充连接，需兼容客户端。"),
+    "trojan": ("经典兼容", "适用于支持 Trojan 的传统客户端、设备及路由器。"),
+    "ws": ("兼容备用", "适用于支持 WebSocket 传输的客户端。"),
+    "reality-grpc": ("传输备用", "另一种 REALITY 传输方式，不使用 Vision 流控。"),
+    "vless-grpc": ("HTTP2备用", "适用于有 HTTP/2 传输需求且支持 gRPC 的客户端。"),
+    "trojan-ws": ("经典备用", "适用于支持 Trojan WebSocket 的客户端。"),
+    "tuic": ("高频交互", "可在客户端和 UDP 网络均适用时尝试实时交互。"),
+    "ss2022": ("专项连接", "适合专项连接及支持相应加密算法的客户端。"),
+}
+BOUNDARY = (
+    "127.0.0.0/8", "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10",
+    "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15",
+    "224.0.0.0/3", "::/128", "::1/128", "::ffff:0:0/96", "64:ff9b::/96",
+    "64:ff9b:1::/48", "fc00::/7", "fe80::/10", "ff00::/8",
+)
+HOST_RE = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+PEM_RE = re.compile(br"-----BEGIN CERTIFICATE-----\s+.+?-----END CERTIFICATE-----", re.S)
+
+
+class Stop(Exception):
+    pass
+
+
+class PrerequisitePending(Stop):
+    pass
+
+
+class DeploymentDNSPending(PrerequisitePending):
+    pass
+
+
+class CloudflareAuthorization(Stop):
+    pass
+
+
+class SessionEnded(KeyboardInterrupt):
+    pass
+
+
+def session_ended(_signal, _frame):
+    raise SessionEnded
+
+
+class HTTPSOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise Stop("已拒绝非 HTTPS 重定向。")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def operation(args, *, name=None, live=False, check=True, env=None, timeout=120):
+    try:
+        result = subprocess.run([str(i) for i in args], capture_output=not live,
+                                timeout=timeout, check=False, env=env)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Stop(f"{name or args[0]} 无法运行或超时。") from exc
+    if check and result.returncode != 0:
+        raise Stop(f"{name or args[0]} 失败（返回码 {result.returncode}）。")
+    return result
+
+
+def output(args, **kw):
+    return operation(args, **kw).stdout.decode("utf-8", "replace").strip()
+
+
+ANSI_CODES={"green":"\033[32m","yellow":"\033[33m","red":"\033[31m","cyan":"\033[36m","dim":"\033[90m","bold":"\033[1m"}
+
+
+def ansi_enabled():
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM","")!="dumb"
+
+
+def c_text(text,color):
+    if not color or not ansi_enabled():
+        return text
+    return f"{ANSI_CODES.get(color,'')}{text}\033[0m"
+
+
+def fmt_duration(seconds):
+    total=max(0,int(round(seconds)))
+    hours,rem=divmod(total,3600)
+    minutes,secs=divmod(rem,60)
+    if hours:
+        return f"{hours:02d}时{minutes:02d}分{secs:02d}秒"
+    return f"{minutes:02d}分{secs:02d}秒"
+
+
+def progress_bar(percent,width=20,color=None):
+    pct=max(0,min(100,int(round(percent))))
+    filled=round(width*pct/100)
+    bar="█"*filled+"░"*(width-filled)
+    return f"[{c_text(bar,color)}] {pct}%"
+
+
+def print_step_progress(title,current_step,total_steps,detail="",*,done=False):
+    pct=100 if done or total_steps<=0 else max(0,min(100,int(round(current_step*100/total_steps))))
+    color="green" if pct>=100 else "cyan"
+    tag=c_text("[100%]" if pct>=100 else f"[{pct:3d}%]",color)
+    suffix=f" · {detail}" if detail else ""
+    print(f"{tag} {title} {progress_bar(pct,16,color)} ({min(current_step,total_steps)}/{total_steps}){suffix}",flush=True)
+
+
+class DeployProgress:
+    """Unified, real-data-only ANSI progress tracker for smart deploy and resume."""
+    def __init__(self,state):
+        self.started=time.monotonic()
+        self.tasks=[]
+        self.status={}
+        self.detail={}
+        self.pct={}
+        self.wait_info=None
+        self.rebuild(state)
+
+    def rebuild(self,state):
+        task=state.get("wizard") or {}
+        items=[]
+        if state.get("zone"):
+            if task.get("auto_dns"):
+                items.append(("dns_create","Cloudflare DNS 记录创建"))
+            items.append(("dns_verify","权威与公共 DNS 校验"))
+        items.append(("base_install","基础组件安装"))
+        total_nodes=sum(count for _,count in task.get("modes",[]))
+        if total_nodes:
+            items.append(("direct_nodes",f"直连节点部署"))
+        if task.get("xray_subscription"):
+            items.append(("xray","兼容订阅（v2rayNG/v2rayN）"))
+        if task.get("admin"):
+            items.append(("admin","S-UI HTTPS 后台"))
+        if task.get("substore"):
+            items.append(("substore","Sub-Store 核心服务"))
+        if task.get("store_admin"):
+            items.append(("store-admin","Sub-Store HTTPS 后台"))
+        if task.get("aggregate"):
+            items.append(("aggregate","正式聚合发布"))
+            items.append(("aggregate-qr","聚合二维码工具"))
+        if task.get("federation"):
+            items.append(("federation","多 VPS 联合聚合登记"))
+        for role in task.get("roles",[]):
+            items.append((role,"Cloudflare CDN 回源" if role=="cdn" else "Named Tunnel 入口"))
+        items.append(("bbr","BBR 与 fq 网络队列"))
+        items.append(("fail2ban","SSH Fail2ban 防护"))
+        items.append(("firewall","最终安全确认（严格防护）"))
+        self.tasks=items
+        finished=set(task.get("finished") or [])
+        reasons=task.get("reasons") or {}
+        for key,_ in items:
+            if key not in self.status:
+                if key in finished:
+                    self.status[key]="done"
+                    self.pct[key]=100
+                elif key in reasons:
+                    self.status[key]="pending"
+                    self.detail[key]=reasons[key]
+                    self.pct[key]=0
+                else:
+                    self.status[key]="todo"
+                    self.pct[key]=0
+        if total_nodes:
+            try:
+                if STATE.is_file():
+                    cur=current()
+                    done_nodes=total_nodes-len(list(missing_plan(cur,task.get("modes",[]))))
+                    self.set_nodes(done_nodes,total_nodes)
+            except (Stop,OSError):
+                pass
+
+    def set_nodes(self,done_nodes,total_nodes):
+        if total_nodes<=0:
+            return
+        pct=int(round(done_nodes*100/total_nodes))
+        self.detail["direct_nodes"]=f"{done_nodes}/{total_nodes}"
+        self.pct["direct_nodes"]=pct
+        if done_nodes>=total_nodes:
+            self.status["direct_nodes"]="done"
+        elif done_nodes>0:
+            self.status["direct_nodes"]="running"
+
+    def set(self,key,state_name,*,percent=None,detail=""):
+        if key not in self.status:
+            return
+        self.status[key]=state_name
+        if detail:
+            self.detail[key]=detail
+        elif state_name=="done":
+            self.detail.pop(key,None)
+        if state_name=="done":
+            self.pct[key]=100
+        elif percent is not None:
+            self.pct[key]=max(0,min(99,int(round(percent))))
+
+    def overall_percent(self):
+        if not self.tasks:
+            return 0
+        total=len(self.tasks)
+        score=0.0
+        all_done=True
+        for key,_ in self.tasks:
+            st=self.status.get(key,"todo")
+            if st=="done":
+                score+=1.0
+            else:
+                all_done=False
+                score+=max(0,min(99,self.pct.get(key,0)))/100.0
+        pct=int(round(score*100/total))
+        if not all_done:
+            return min(99,pct)
+        return 100
+
+    def render(self,*,wait=None,headline="ViaZen V2.0.2 Ultimate · 智能部署",running_note=True):
+        self.wait_info=wait
+        overall=self.overall_percent()
+        elapsed_total=fmt_duration(time.monotonic()-self.started)
+        bar_color="green" if overall==100 else "yellow" if self.wait_info else "cyan"
+        lines=[
+            "",
+            c_text(headline,"bold"),
+            f"总体部署进度 {progress_bar(overall,20,bar_color)} · 累计耗时：{elapsed_total}",
+            "",
+        ]
+        for key,label in self.tasks:
+            st=self.status.get(key,"todo")
+            extra=self.detail.get(key,"")
+            suffix=f" {extra}" if extra else ""
+            if st=="done":
+                lines.append(f"{c_text('[100%]','green')} {label}{suffix}")
+            elif st=="running":
+                p=self.pct.get(key,0)
+                lines.append(f"{c_text(f'[执行中 {p:2d}%]','cyan')} {label}{suffix}")
+            elif st=="waiting":
+                lines.append(f"{c_text('[等待中]','yellow')} {label}{suffix}")
+            elif st=="pending":
+                lines.append(f"{c_text('[待处理]','yellow')} {label}{suffix}")
+            elif st=="failed":
+                lines.append(f"{c_text('[失败]','red')} {label}{suffix}")
+            else:
+                lines.append(f"{c_text('[待执行]','dim')} {label}")
+        if self.wait_info:
+            w=self.wait_info
+            lines.append("")
+            if "step_pct" in w:
+                lines.append(f"当前步骤进度 {progress_bar(w['step_pct'],20,'cyan')}")
+            if "neg_pct" in w:
+                lines.append(f"否定缓存进度 {progress_bar(w['neg_pct'],20,'yellow')}")
+            if "budget_pct" in w:
+                bcolor="red" if w.get("timed_out") else "yellow"
+                lines.append(f"当前等待预算 {progress_bar(w['budget_pct'],20,bcolor)}")
+            if w.get("domain"):
+                lines.append(f"当前域名：{w['domain']}")
+            if w.get("task"):
+                lines.append(f"当前任务：{w['task']}")
+            if w.get("elapsed") is not None:
+                lines.append(f"已等待：{fmt_duration(w['elapsed'])}")
+            if w.get("remaining") is not None:
+                lines.append(f"剩余等待预算：{fmt_duration(w['remaining'])}")
+            if w.get("next_check") is not None:
+                lines.append(f"下次复查：{max(0,int(round(w['next_check'])))}秒")
+        if running_note and overall<100:
+            lines.extend(["",c_text("程序正常运行，无需人工干预。","dim")])
+        print("\n".join(lines),flush=True)
+
+
+PROGRESS=None
+
+
+def as_sui(*args, **kw):
+    # Official S-UI puts its intermediate backup next to argv[0]. Keep the actual binary root-owned.
+    command=[BIN,*args]
+    if args[0]=="backup":
+        command=["bash","-c",'exec -a "$1" "$2" "${@:3}"',"viazen",DB/"sui",BIN,*args]
+    return operation(["runuser", "-u", ACCOUNT, "--", "env", f"SUI_DB_FOLDER={DB}", *command], **kw)
+
+
+def sui_versions(binary=None):
+    report=output([binary,"-v"],name="检查官方面板版本") if binary else as_sui("-v",name="检查官方面板版本").stdout.decode("utf-8","replace")
+    versions=re.search(r"(?m)^S-UI Panel[ \t]+([0-9.]+)[ \t]*\r?\nSing-Box[ \t]+v([0-9.]+)[ \t]*$",report)
+    if not versions:
+        raise Stop("无法识别官方面板及核心版本。")
+    return versions.groups()
+
+
+def verify_sui_version():
+    if sui_versions()!=(SUI_VERSION,CORE_VERSION):
+        raise Stop("面板或核心版本超出已验证范围，请核对固定版本和 API。")
+
+
+def atomic(path, data, mode=0o600):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix="." + path.name + "-", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data if isinstance(data, bytes) else data.encode())
+            os.fchmod(stream.fileno(), mode)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def require_root():
+    if os.geteuid() != 0:
+        raise Stop("此操作需要管理员权限，请从 SSH 终端运行 sudo bash viazen.sh。")
+
+
+def process_start(pid):
+    try:
+        return Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")",1)[1].split()[19]
+    except (OSError,ValueError,IndexError,TypeError):
+        return None
+
+
+@contextlib.contextmanager
+def shell_lock(operation_name="ViaZen 维护"):
+    require_root()
+    with LOCK_FILE.open("a+",encoding="utf-8") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            details=""
+            try:
+                stream.seek(0)
+                holder=json.loads(stream.read(1024))
+                start=process_start(holder["pid"])
+                if start and start==holder["start"]:
+                    details=f" {holder['operation']}，PID {holder['pid']}，终端 {holder['tty']}，取得锁 {holder['acquired']}。"
+            except (ValueError,KeyError,TypeError,OSError):
+                pass
+            raise Stop("已有 ViaZen 操作在运行。"+details+
+                       "请等待任务结束，或回到原终端按 Ctrl+C 取消等待中的操作。请勿删除锁文件。") from None
+        if TRIAL_STATE.is_file():
+            if active("viazen-guard-rescue.timer") or active("viazen-guard-rescue.service"):
+                raise Stop("严格防护试用的独立回退仍在等待或执行。回退结束前暂缓其他维护写入。")
+        terminal=os.ttyname(0) if sys.stdin.isatty() else "无交互终端"
+        record={"pid":os.getpid(),"start":process_start(os.getpid()),"tty":terminal,
+                "operation":operation_name,"acquired":time.strftime("%Y-%m-%d %H:%M:%S %z")}
+        stream.seek(0)
+        stream.truncate()
+        json.dump(record,stream,ensure_ascii=False)
+        stream.flush()
+        yield
+
+
+def save(state):
+    atomic(STATE, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+
+
+def current():
+    if not STATE.is_file():
+        raise Stop("未发现 ViaZen 安装记录。")
+    state = json.loads(STATE.read_text())
+    if state.get("version") != VERSION:
+        raise Stop("安装记录版本不兼容。")
+    return state
+
+
+def cleaned(text):
+    if any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text):
+        raise Stop("输入含控制字符，请重新输入。")
+    return text.strip()
+
+
+def ask(message, default=None):
+    prompt = message + (f" [{default}]" if default is not None else "")
+    if len(prompt)>25:
+        print(prompt)
+        prompt = "请输入"
+    entered = cleaned(input(prompt + "："))
+    if entered.lower() in ("返回", "cancel"):
+        raise Stop("已取消。")
+    return entered or (str(default) if default is not None else "")
+
+
+def confirm(message):
+    return ask(message + "（输入「确认」继续）") == "确认"
+
+
+def menu_choice(message,options,default=None):
+    valid={str(option) for option in options}
+    while True:
+        value=ask(message,default)
+        if value.isascii() and value.isdigit() and (choice:=value.lstrip("0") or "0") in valid:
+            return choice
+        print("请选择当前菜单显示的编号。")
+
+
+def host(value):
+    value=value.strip()
+    if "://" in value or "/" in value or ":" in value:
+        try:
+            url=urllib.parse.urlsplit(value if "://" in value else "https://"+value)
+            if (url.scheme!="https" or url.username is not None or url.password is not None
+                    or url.path not in ("","/") or url.query or url.fragment or not url.hostname):
+                raise ValueError
+            if url.port not in (None,443):
+                raise Stop("此处只填域名。非 443 端口请在端口字段填写；Reality 目标当前使用 443。")
+            value=url.hostname
+        except ValueError:
+            raise Stop("请输入域名或不含凭据、路径和查询的 HTTPS 地址。") from None
+    normalized = value.lower().rstrip(".")
+    if not HOST_RE.fullmatch(normalized):
+        raise Stop("请输入有效的 ASCII 节点子域名。国际化域名请使用 Punycode。")
+    return normalized
+
+
+def port(value):
+    if not value.isascii() or not value.isdecimal() or not 1024 <= int(value) <= 65535:
+        raise Stop("端口须在 1024 到 65535 之间。")
+    return int(value)
+
+
+def os_info():
+    try:
+        return dict(line.strip().split("=", 1) for line in Path("/etc/os-release").read_text().splitlines()
+                    if "=" in line and not line.lstrip().startswith("#"))
+    except OSError:
+        return {}
+
+
+def platform_check():
+    info = os_info()
+    release = (info.get("ID", "").strip('"'), info.get("VERSION_ID", "").strip('"'))
+    if release not in (("debian","12"),("debian","13"),("ubuntu","24.04"),("ubuntu","26.04")) or platform.machine() != "x86_64":
+        raise Stop("安装目标为 Debian 12/13 或 Ubuntu 24.04/26.04 LTS 的 x86_64 系统。")
+    if not Path("/run/systemd/system").is_dir() or sys.version_info < (3, 11):
+        raise Stop("需要 systemd 和 Python 3.11 或更高版本。")
+    if any(not shutil.which(command) for command in ("ss","curl","openssl","systemctl","ip","apt-get")) or not Path("/etc/ssl/certs/ca-certificates.crt").is_file():
+        raise Stop("当前系统缺少可信 CA、iproute2、curl、OpenSSL 或受支持的系统软件源。")
+    mem = int(re.search(r"(?m)^MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text())[1])
+    free = shutil.disk_usage("/var").free
+    if mem < 800_000 or free < 650 * 1024**2:
+        raise Stop("建议至少约 1 GB 内存及 650 MiB 可用磁盘，当前资源不足。")
+    return mem // 1024, free // 1024**2
+
+
+def active(unit):
+    return operation(["systemctl", "is-active", "--quiet", unit], check=False).returncode == 0
+
+
+def deployment_stage(state):
+    phase=state.get("phase","未登记")
+    if phase=="就绪":
+        return "部分部署完成，向导仍有待完成任务" if state.get("wizard") else "本机部署就绪"
+    return phase
+
+
+def status():
+    print("系统", os_info().get("PRETTY_NAME", platform.system()).strip('"'), platform.machine())
+    print("内核", platform.release(), "CPU", os.cpu_count())
+    if not Path("/run/systemd/system").is_dir():
+        return
+    print("S-UI", "运行中" if active("s-ui.service") else "未运行")
+    print("ViaZen 防护", "运行中" if active("viazen-guard.service") else "未运行")
+    if STATE.exists() and os.geteuid() == 0:
+        state = current()
+        print("部署阶段",deployment_stage(state),"订阅入口","已开放本机防火墙" if state.get("public") else "仅限本机")
+        print("公网连通性须由客户端所在网络复查。")
+
+
+def trusted_open():
+    return urllib.request.build_opener(HTTPSOnly(), urllib.request.ProxyHandler({}))
+
+
+def public_ipv4():
+    try:
+        with trusted_open().open("https://api.ipify.org", timeout=6) as response:
+            value = ipaddress.IPv4Address(response.read(64).decode("ascii").strip())
+            return str(value) if value.is_global else ""
+    except (ValueError, OSError):
+        return ""
+
+
+def valid_ip(value,version=4):
+    family=f"IPv{version}"
+    try:
+        result=ipaddress.ip_address(value)
+        if result.version!=version or getattr(result,"scope_id",None):
+            raise ValueError
+    except ValueError as exc:
+        raise Stop(f"请输入有效的公网 {family}。") from exc
+    if (not result.is_global or result.is_multicast or result.is_reserved or
+            version==6 and result not in ipaddress.ip_network("2000::/3")):
+        raise Stop(f"此模式需要公网 {family}，局域网或保留地址不可作为正式入口。")
+    return str(result)
+
+
+def public_ipv6_candidates():
+    if not socket.has_ipv6 or not shutil.which("ip"):
+        return []
+    try:
+        interfaces=json.loads(output(["ip","-j","-6","address","show","scope","global"]))
+    except (Stop,ValueError):
+        return []
+    addresses=[]
+    for interface in interfaces:
+        if "UP" not in interface.get("flags",[]):
+            continue
+        for item in interface.get("addr_info",[]):
+            if any(item.get(flag) for flag in ("tentative","dadfailed","deprecated","temporary")):
+                continue
+            try:
+                value=valid_ip(item.get("local"),6)
+            except Stop:
+                continue
+            if value not in addresses:
+                addresses.append(value)
+    return addresses
+
+
+def selected_addresses(state):
+    return (state["address"],state["address6"]) if state.get("address6") else (state["address"],)
+
+
+def ipv6_enabled(state):
+    return bool(state.get("address6") or ":" in state.get("address",""))
+
+
+def state_ipv6(state):
+    if not state:
+        return ""
+    raw=state.get("address6") or (state.get("address","") if ":" in state.get("address","") else "")
+    obj=ip_identity(raw)
+    return obj.compressed if obj and obj.version==6 else ""
+
+
+def ipv4_enabled(state):
+    if not state:
+        return False
+    obj=ip_identity(state.get("address",""))
+    return bool(obj and obj.version==4)
+
+
+def verify_ipv6_plan(state):
+    if ipv6_enabled(state) and (state.get("address6") or state["address"]) not in public_ipv6_candidates():
+        raise PrerequisitePending("保存计划中的 IPv6 地址尚未在本机就绪。恢复该地址后可继续原计划。")
+
+
+def direct_listen(state):
+    return "::" if ipv6_enabled(state) else "0.0.0.0"
+
+
+def plan_addresses(zone):
+    found=public_ipv6_candidates()
+    choice="1"
+    if found:
+        prompt="地址族：1 IPv4；2 仅 IPv6"+("；3 双栈（A 和 AAAA）" if zone else "")
+        choice=menu_choice(prompt,(1,2,3) if zone else (1,2),1)
+    if choice=="1":
+        return {"address":valid_ip(ask("公网 IPv4",public_ipv4() or None))}
+    address6=valid_ip(ask("公网 IPv6（须已配置到本机）",found[0]),6)
+    if address6 not in found:
+        raise Stop("所选 IPv6 未在本机就绪。请检查接口，或重新选择 IPv4。")
+    if choice=="2":
+        return {"address":address6}
+    return {"address":valid_ip(ask("公网 IPv4",public_ipv4() or None)),"address6":address6}
+
+
+def dns_addresses(domain):
+    try:
+        result=subprocess.run(["getent","ahosts",domain],capture_output=True,text=True,timeout=4)
+        return {str(ipaddress.ip_address(row.split()[0])) for row in result.stdout.splitlines() if row.strip()}
+    except (OSError,subprocess.TimeoutExpired,ValueError):
+        return set()
+
+
+PUBLIC_DNS_RESOLVERS=("https://cloudflare-dns.com/dns-query","https://dns.google/resolve")
+SMART_DNS=None
+
+
+def verify_dns_match(domain,matches,requirement,*,wait,expected=None):
+    if SMART_DNS is not None and domain in SMART_DNS.records:
+        return SMART_DNS.require(domain,matches,expected)
+    delays=(0,1,2,4,8) if wait else (0,)
+    for index,delay in enumerate(delays):
+        if delay:
+            time.sleep(delay)
+        local=dns_addresses(domain)
+        if matches(local):
+            print(domain,"本机 DNS 匹配。",requirement)
+            return local
+        if index in (0,len(delays)-1):
+            answers=[]
+            details=[]
+            for label,resolver in zip(("Cloudflare","Google"),PUBLIC_DNS_RESOLVERS):
+                try:
+                    answer=public_dns_addresses(resolver,domain)
+                except Stop as exc:
+                    details.append(f"{label}：{exc}")
+                except (OSError,ValueError,KeyError,TypeError,AttributeError):
+                    details.append(f"{label}：查询超时、连接失败或响应异常")
+                else:
+                    answers.append(answer)
+                    details.append(f"{label}：{'匹配' if matches(answer) else '地址未匹配'}")
+            if len(answers)==len(PUBLIC_DNS_RESOLVERS) and all(matches(answer) for answer in answers):
+                print(domain,"本机 DNS 暂未匹配，两个公共递归器均验证通过。客户端网络及证书继续独立检查。")
+                return set.union(*answers)
+        if wait and index==0:
+            print(domain,"等待 DNS 匹配后复查。",flush=True)
+    observed="、".join(sorted(local)) or "无地址"
+    raise PrerequisitePending(f"{domain} 本机 DNS：{observed}；{'；'.join(details)}。"
+                              f"{requirement} 请核对权威记录，随后从菜单 01 续接。")
+
+
+def verify_direct_dns(domain,address,*,wait=False):
+    expected={address} if isinstance(address,str) else set(address)
+    expected_label="、".join(sorted(expected))
+    return verify_dns_match(domain,lambda result: result==expected,
+                            f"灰云记录要求只解析到 {expected_label}。",wait=wait,expected=expected)
+
+
+def sub_host(state):
+    return state.get("subscription_domain") or state["domain"]
+
+
+def ip_identity(name):
+    try:
+        return ipaddress.ip_address(name)
+    except ValueError:
+        return None
+
+
+def url_host(name):
+    identity=ip_identity(name)
+    return f"[{identity}]" if identity and identity.version==6 else name
+
+
+def ingress(state, role):
+    if role == "direct":
+        return {"host":state["domain"],"listen":direct_listen(state)}
+    return state.get("ingress", {}).get(role)
+
+
+def endpoint(state, role, local_port):
+    entry = ingress(state, role)
+    return entry["host"], (443 if role == "tunnel" else local_port)
+
+
+def firewall_conflict():
+    managed = ["firewalld.service"] if active("firewalld.service") else []
+    if shutil.which("ufw"):
+        status=operation(["ufw","status"],env=dict(os.environ,LC_ALL="C"),check=False)
+        if status.returncode!=0 or not status.stdout.decode(errors="replace").startswith("Status: inactive"):
+            managed.append("UFW")
+    elif active("ufw.service"):
+        managed.append("无法核实规则的 UFW")
+    if shutil.which("nft"):
+        result = operation(["nft","-j","list","ruleset"],check=False)
+        if result.returncode != 0:
+            raise Stop("无法读取 nftables 实际规则。")
+        objects = json.loads(result.stdout)["nftables"]
+        owned={"viazen_guard"}
+        if (BASE/"fail2ban-owned").is_file():
+            owned.add("viazen_f2b")
+        if (BASE/"substore.nft").is_file(): owned.add("viazen_substore")
+        if foreign_nft_policy(objects,owned):
+            managed.append("现有 nftables 规则")
+    if managed:
+        raise Stop("检测到已有防火墙：" + "、".join(managed) + "。初装需使用已核对的独立环境，原有规则继续由管理员管理。")
+
+
+def foreign_nft_policy(objects,owned):
+    for entry in objects:
+        for kind,item in entry.items():
+            if kind in ("metainfo","table") or item.get("table") in owned:
+                continue
+            if kind=="chain" and "hook" not in item:
+                continue
+            if kind=="chain" and item.get("type")=="filter" and item.get("policy")=="accept":
+                continue
+            return True
+    return False
+
+
+def used_ports():
+    if not shutil.which("ss"):
+        raise Stop("缺少 iproute2（ss）。")
+    result = set()
+    for line in output(["ss","-H","-lntu"]).splitlines():
+        fields = line.split()
+        if len(fields) >= 5:
+            match = re.search(r":(\d+)$", fields[4])
+            if match:
+                result.add(int(match[1]))
+    return result
+
+
+def make_guard(state):
+    uid = pwd.getpwnam(ACCOUNT).pw_uid
+    native=bool(state.get("native_admin") and not state.get("admin_locked") and state.get("phase")!="恢复待验证")
+    port_set = [] if native else [state["panel_port"]]
+    if not state.get("public"):
+        port_set.append(state["sub_port"])
+    port_set.extend(state.get("staged", []))
+    guarded = "\n    ".join(f'iifname != "lo" {proto} dport {{ {", ".join(map(str,sorted(set(values))))} }} drop'
+                            for proto,values in (("tcp",port_set),("udp",[*port_set,state["panel_port"]])) if values)
+    private4 = ", ".join(item for item in BOUNDARY if ":" not in item)
+    private6 = ", ".join(item for item in BOUNDARY if ":" in item)
+    scope = []
+    if native:
+        # Upstream trusts proxy headers from private peers. Public direct mode
+        # admits global IPv4 sources and reserves loopback for local maintenance.
+        scope.append(f'iifname != "lo" ip saddr {{ {private4} }} tcp dport {state["panel_port"]} drop')
+        rejected=f'ip6 saddr {{ {private6} }}' if ipv6_enabled(state) else 'meta nfproto ipv6'
+        scope.append(f'iifname != "lo" {rejected} tcp dport {state["panel_port"]} drop')
+    port_rules=state.get("port_rules",{})
+    admin_ipv6=False
+    if admin:=state.get("store_admin"):
+        admin_ipv6=bool(admin.get("ipv6")) and ipv6_enabled(state) and not admin.get("network")
+        if admin.get("network"):
+            scope.append(f'iifname != "lo" ip saddr != {admin["network"]} tcp dport {admin["port"]} drop')
+            scope.append(f'iifname != "lo" meta nfproto ipv6 tcp dport {admin["port"]} drop')
+        elif admin_ipv6:
+            scope.append(f'iifname != "lo" ip6 saddr {{ {private6} }} tcp dport {admin["port"]} drop')
+        else:
+            scope.append(f'iifname != "lo" meta nfproto ipv6 tcp dport {admin["port"]} drop')
+    for proto in ("tcp","udp"):
+        close=port_rules.get(proto,{}).get("closed",[])
+        if close:
+            scope.append(f'iifname != "lo" {proto} dport {{ {", ".join(map(str,close))} }} drop')
+    edge_nodes=list(state.get("access", {}).values())
+    if state.get("subscription_nets"):
+        edge_nodes.append({"role":"cdn","port":state["sub_port"],**state["subscription_nets"]})
+    for node in edge_nodes:
+        if node["role"] == "cdn":
+            for family in (4, 6):
+                ranges = node.get(f"net{family}", [])
+                proto = "ip" if family == 4 else "ip6"
+                selector = f'{proto} saddr != {{ {", ".join(ranges)} }}' if ranges else f'meta nfproto ipv{family}'
+                scope.append(f'iifname != "lo" {selector} tcp dport {node["port"]} drop')
+            scope.append(f'iifname != "lo" udp dport {node["port"]} drop')
+        elif node["role"] == "tunnel":
+            for proto in ("tcp", "udp"):
+                scope.append(f'iifname != "lo" {proto} dport {node["port"]} drop')
+    if ipv6_enabled(state):
+        allowed6=valid_ip(state.get("address6") or state["address"],6)
+        direct={"tcp":set(),"udp":set()}
+        if state.get("public") and not state.get("subscription_nets"):
+            direct["tcp"].add(state["sub_port"])
+        if native:
+            direct["tcp"].add(state["panel_port"])
+        if admin_ipv6 and (admin:=state.get("store_admin")):
+            direct["tcp"].add(admin["port"])
+        if alias:=state.get("subscription_alias"):
+            direct["tcp"].add(alias["port"])
+        for node in edge_nodes:
+            if node["role"] in ("direct","domain"):
+                for proto in direct:
+                    if node["transport"] in ("both",proto):
+                        direct[proto].add(node["port"])
+        for proto,ports in direct.items():
+            if ports:
+                numbers=", ".join(map(str,sorted(ports)))
+                scope.append(f'iifname != "lo" ip6 daddr != {allowed6} {proto} dport {{ {numbers} }} drop')
+                if not state.get("address6"):
+                    scope.append(f'iifname != "lo" meta nfproto ipv4 {proto} dport {{ {numbers} }} drop')
+    strict=state.get("strict_firewall")
+    if strict:
+        opens={"tcp":set(strict["ssh"]+strict["extra_tcp"]),"udp":set()}
+        if state.get("public"):
+            opens["tcp"].add(state["sub_port"])
+        if native:
+            opens["tcp"].add(state["panel_port"])
+        if state.get("store_admin"):
+            opens["tcp"].add(state["store_admin"]["port"])
+        if alias:=state.get("subscription_alias"):
+            opens["tcp"].add(alias["port"])
+        for node in state.get("access",{}).values():
+            if node["role"]=="tunnel":
+                continue
+            for proto in opens:
+                if node["transport"] in (proto,"both"):
+                    opens[proto].add(node["port"])
+        for proto in opens:
+            opens[proto].update(port_rules.get(proto,{}).get("allowed",[]))
+        scope += ['iifname "lo" accept','ct state established,related accept',
+                  'ip protocol icmp accept','meta l4proto ipv6-icmp accept',
+                  'ip protocol udp udp sport 67 udp dport 68 accept',
+                  'meta nfproto ipv6 udp sport 547 udp dport 546 accept']
+        for proto,opened in opens.items():
+            if opened:
+                numbers=", ".join(map(str,sorted(opened)))
+                scope.append(f'{proto} dport {{ {numbers} }} accept')
+        scope.append("drop")
+    scoped = "\n    ".join(scope)
+    admin_gate=f'oifname "lo" meta skuid != 0 tcp dport {state["panel_port"]} drop' if state.get("admin_locked") else ""
+    return f"""add table inet viazen_guard
+delete table inet viazen_guard
+table inet viazen_guard {{
+  chain input {{
+    type filter hook input priority -20; policy accept;
+    {guarded}
+    {scoped}
+  }}
+  chain egress {{
+    type filter hook output priority -20; policy accept;
+    {admin_gate}
+    meta skuid {uid} ct state established,related accept
+    meta skuid {uid} oifname "lo" ip daddr 127.0.0.53 udp dport 53 accept
+    meta skuid {uid} oifname "lo" ip daddr 127.0.0.53 tcp dport 53 accept
+    meta skuid {uid} fib daddr type local drop
+    meta skuid {uid} ip daddr {{ {private4} }} drop
+    meta skuid {uid} ip6 daddr {{ {private6} }} drop
+  }}
+}}
+"""
+
+
+def refresh_guard(state):
+    rules = make_guard(state)
+    with tempfile.TemporaryDirectory(dir=BASE) as temp:
+        candidate = Path(temp) / "rules.nft"
+        atomic(candidate, rules)
+        operation(["nft","--check","-f",candidate], name="防火墙规则语法检查")
+        operation(["nft","-f",candidate], name="应用 ViaZen 独立防火墙")
+        atomic(GUARD, rules)
+    operation(["nft","list","table","inet","viazen_guard"],name="复查实际防火墙规则")
+
+
+class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
+    max_redirections=2
+    max_repeats=1
+
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        target=urllib.parse.urlsplit(newurl)
+        if (urllib.parse.urlsplit(req.full_url).netloc!="github.com" or target.scheme!="https"
+                or target.netloc not in ("release-assets.githubusercontent.com","objects.githubusercontent.com")):
+            raise Stop("固定组件下载已拒绝非官方重定向。")
+        return super().redirect_request(req,fp,code,msg,headers,newurl)
+
+
+def cached_release(url,digest,cap):
+    source=urllib.parse.urlsplit(url)
+    name=source.path.rsplit("/",1)[-1]
+    if (source.scheme!="https" or source.netloc not in ("github.com","nodejs.org")
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*",name)):
+        raise Stop("固定组件来源无效。")
+    folder=BASE/"component-cache"
+    folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    info=folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o077:
+        raise Stop("固定组件缓存目录必须由 root 持有，权限为 0700。")
+    path=folder/(digest+"-"+name)
+    if path.exists() or path.is_symlink():
+        info=path.lstat()
+        if (stat.S_ISREG(info.st_mode) and info.st_uid==0 and not info.st_mode&0o077
+                and 0<info.st_size<=cap and file_sha(path)==digest):
+            print("[复用] 已核验的固定组件",name)
+            return path
+    opener=urllib.request.build_opener(ReleaseRedirect(),urllib.request.ProxyHandler({}))
+    for attempt in range(2):
+        temporary=None
+        try:
+            with tempfile.NamedTemporaryFile(dir=folder,prefix=".release-",delete=False) as dest:
+                temporary=Path(dest.name)
+                deadline=time.monotonic()+90
+                hasher=hashlib.sha256()
+                count=0
+                with opener.open(url,timeout=12) as response:
+                    cl_hdr=response.headers.get("Content-Length","")
+                    total_bytes=int(cl_hdr) if cl_hdr.isdigit() and int(cl_hdr)>0 else 0
+                    started_dl=time.monotonic()
+                    last_draw=0.0
+                    last_pct=-1
+                    is_tty=ansi_enabled()
+                    while chunk:=response.read1(min(256*1024,cap+1-count)):
+                        count+=len(chunk)
+                        if count>cap:
+                            raise Stop("固定组件超过大小限制。")
+                        if time.monotonic()>deadline:
+                            raise TimeoutError("release deadline")
+                        hasher.update(chunk)
+                        dest.write(chunk)
+                        now_dl=time.monotonic()
+                        if total_bytes:
+                            pct=min(99,int(count*100/total_bytes))
+                            if (is_tty and now_dl-last_draw>=0.4) or (not is_tty and pct-last_pct>=25):
+                                line=f"下载 {name} {progress_bar(pct,16,'cyan')} · {count/1048576:.1f}/{total_bytes/1048576:.1f} MiB · {fmt_duration(now_dl-started_dl)}"
+                                print(("\r"+line) if is_tty else line,end="" if is_tty else "\n",flush=True)
+                                last_draw,last_pct=now_dl,pct
+                        elif now_dl-last_draw>=1.0:
+                            line=f"下载 {name} 已接收 {count/1048576:.1f} MiB · {fmt_duration(now_dl-started_dl)}"
+                            print(("\r"+line) if is_tty else line,end="" if is_tty else "\n",flush=True)
+                            last_draw=now_dl
+                    if is_tty and last_draw:
+                        print("",flush=True)
+                if not count or (total_bytes and count!=total_bytes) or hasher.hexdigest()!=digest:
+                    raise Stop("固定组件 SHA-256 与发行记录不符。")
+                dest.flush()
+                os.fsync(dest.fileno())
+            os.replace(temporary,path)
+            print(c_text(f"[100%] 已下载并核验 {name}（{count/1048576:.1f} MiB）","green"),flush=True)
+            return path
+        except (OSError,http.client.HTTPException) as exc:
+            if attempt or isinstance(exc,urllib.error.HTTPError) and exc.code<500:
+                raise Stop("无法获取已核验的固定组件 "+name+"。") from exc
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+
+def fetch_sui():
+    return cached_release(SUI_URL,SUI_SHA256,180*1024**2)
+
+
+def unpack_sui(archive,work,*,with_unit=False):
+    files=[("sui",180*1024**2,0o755)]
+    if with_unit:
+        files.append(("s-ui.service",64*1024,0o644))
+    try:
+        with tarfile.open(archive,"r:gz") as bundle:
+            for name,cap,mode in files:
+                member=bundle.getmember("s-ui/"+name)
+                if not member.isfile() or not 0<member.size<=cap:
+                    raise Stop("S-UI 官方安装包结构异常。")
+                atomic(work/name,bundle.extractfile(member).read(),mode)
+    except (tarfile.TarError,KeyError) as exc:
+        raise Stop("S-UI 官方安装包缺少预期文件或无法解包。") from exc
+    candidate=work/"sui"
+    if sui_versions(candidate)!=(SUI_VERSION,CORE_VERSION):
+        raise Stop("下载的 S-UI 和内置核心版本不匹配。")
+    return candidate
+
+
+def require_fresh_install():
+    if STATE.exists() or BIN.parent.exists() or SUI_UNIT.exists() or Path("/usr/bin/s-ui").exists():
+        raise Stop("已有 S-UI 或 ViaZen 记录，请用继续部署或维护菜单。")
+    try:
+        pwd.getpwnam(ACCOUNT)
+    except KeyError:
+        pass
+    else:
+        raise Stop("发现同名服务账户，请确认其现有用途。")
+    if DB.exists() or CERTS.exists() or GUARD_UNIT.exists() or SUI_OVERRIDE.exists():
+        raise Stop("发现既有配置目录或系统服务，已停止。")
+
+
+def install(options=None,*,restore_ports=None):
+    mem, disk = platform_check()
+    require_fresh_install()
+    firewall_conflict()
+    if not shutil.which("curl") or not shutil.which("ip") or not shutil.which("openssl"):
+        raise Stop("请先从 Debian 软件源安装 curl、iproute2、openssl。")
+    print("资源检查通过", f"内存 {mem} MiB，可用磁盘 {disk} MiB")
+    if options is None:
+        detected = public_ipv4()
+        address = valid_ip(ask("公网 IPv4（NAT 请确认显式端口映射）",detected or None))
+        domain = host(ask("节点和订阅使用的子域名（灰云，先手动解析）"))
+        if dns_addresses(domain):
+            verify_direct_dns(domain,address)
+        label = ask("服务器标识（英文小写、数字和短横线）")
+        options = {"address": address, "domain": domain, "label": label}
+    address,domain,label=(options[k] for k in ("address","domain","label"))
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,24}",label):
+        raise Stop("服务器标识格式不正确。")
+    smart=options.get("wizard",{}).get("smart",False)
+    if restore_ports:
+        panel_port,sub_port=restore_ports
+    elif smart:
+        panel_port,sub_port=check_smart_ports(options)["listeners"]
+    else:
+        panel_port = port(ask("管理面板本机端口",2095))
+        sub_port = port(ask("HTTPS 订阅端口",2096))
+    if panel_port == sub_port or {panel_port, sub_port}.intersection(used_ports()):
+        raise Stop("面板或订阅端口占用，请选择其他端口。")
+    print(f"计划安装 S-UI {SUI_VERSION}，面板 {panel_port} 仅限本机。HTTPS 订阅 {sub_host(options)}:{sub_port} 校验后开放。")
+    if not smart and not restore_ports and not confirm("确认安装官方面板"):
+        raise Stop("已取消安装。")
+    BASE.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=BASE) as tmp:
+        work=Path(tmp)
+        print_step_progress("基础组件安装",1,5,"资源与端口已核对，开始获取固定版 S-UI")
+        candidate=unpack_sui(fetch_sui(),work,with_unit=True)
+        print_step_progress("基础组件安装",2,5,"固定版 S-UI 已校验，开始检查 nftables")
+        if not shutil.which("nft"):
+            print("正通过系统软件源安装 nftables…",flush=True)
+            operation(["apt-get","update"],live=True,timeout=300)
+            operation(["apt-get","install","-y","--no-install-recommends","nftables"],live=True,timeout=300)
+        firewall_conflict()
+        print_step_progress("基础组件安装",3,5,"防火墙环境已核对，开始部署服务文件")
+        state = {"version":VERSION,"phase":"安装准备","domain":domain,"address":address,"label":label,
+                 "panel_port":panel_port,"sub_port":sub_port,"panel_path":"app-"+secrets.token_hex(8),
+                 "sub_path":"subscriptions","public":False,"staged":[],"plan":{},**options}
+        save(state)
+        operation(["useradd","--system","--user-group","--home-dir",DB,"--shell","/usr/sbin/nologin",ACCOUNT])
+        account = pwd.getpwnam(ACCOUNT)
+        DB.mkdir(mode=0o700)
+        os.chown(DB,account.pw_uid,account.pw_gid)
+        BIN.parent.mkdir(mode=0o755)
+        BIN.parent.chmod(0o755)
+        atomic(BIN,candidate.read_bytes(),0o755)
+        atomic(SUI_UNIT,(work/"s-ui.service").read_bytes(),0o644)
+        atomic(BIN.parent / ".viazen", f"S-UI {SUI_VERSION}\n")
+    print_step_progress("基础组件安装",4,5,"服务文件已部署，开始初始化数据库")
+    bootstrap=secrets.token_urlsafe(32)
+    verify_sui_version()
+    as_sui("migrate",name="官方数据库初始化")
+    as_sui("setting","-port",panel_port,"-path","/"+state["panel_path"]+"/",
+           "-subPort",sub_port,"-subPath","/"+state["sub_path"]+"/",name="官网面板端口设置")
+    state["admin_locked"]=True
+    save(state)
+    if b"reset admin credentials success" not in as_sui("admin","-username","viazen-admin","-password",bootstrap,name="官方管理员设置").stdout:
+        raise Stop("临时管理员初始化未获官方确认。")
+    atomic(SCRIPT,Path(sys.argv[1]).resolve().read_bytes(),0o700)
+    atomic(SUI_OVERRIDE,f"""[Unit]
+Requires=viazen-guard.service
+After=viazen-guard.service
+[Service]
+User={ACCOUNT}
+Group={ACCOUNT}
+Environment=SUI_DB_FOLDER={DB}
+ExecStart=
+ExecStart=/bin/bash -c 'exec -a {DB}/sui {BIN}'
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths={DB}
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LimitNOFILE=65536
+RestartSec=5s
+""",0o644)
+    atomic(GUARD_UNIT,f"""[Unit]
+Description=ViaZen scoped S-UI traffic guard
+After=network-pre.target nftables.service
+Before=s-ui.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f {GUARD}
+ExecReload=/usr/sbin/nft -f {GUARD}
+[Install]
+WantedBy=multi-user.target
+""",0o644)
+    refresh_guard(state)
+    operation(["systemctl","daemon-reload"])
+    operation(["systemctl","enable","--now","viazen-guard.service","s-ui.service"],name="启动面板和防护")
+    if not active("s-ui.service") or not active("viazen-guard.service"):
+        raise Stop("面板或防护服务异常。保留记录及保护规则，请先检查状态。")
+    for attempt in range(50):
+        try:
+            with socket.create_connection(("127.0.0.1",panel_port),timeout=1):
+                break
+        except OSError:
+            time.sleep(.2)
+    password=secrets.token_urlsafe(32)
+    change_admin(state,"viazen-admin",bootstrap,password)
+    atomic(BASE/"initial-admin",f"viazen-admin\n{password}\n")
+    state.pop("admin_locked")
+    refresh_guard(state)
+    state["phase"] = "等待官方 API 授权"
+    save(state)
+    print_step_progress("基础组件安装",5,5,"S-UI 与基础防护已启动",done=True)
+    if not state.get("wizard"):
+        panel_info(state)
+    return state
+
+
+def panel_info(state, *, guided=False, authorization=True):
+    port_number=state["panel_port"]
+    if state.get("native_admin"):
+        print("官方 HTTPS 后台",panel_origin(state)+"/"+state["panel_path"]+"/")
+        if authorization:
+            print("从官方面板管理短期 API Token。")
+        return
+    print(f"在电脑新开终端，使用原 SSH 用户及服务器地址运行 ssh -NT -L {port_number}:127.0.0.1:{port_number} 用户@服务器")
+    print(f"保持隧道运行，再用浏览器访问 http://127.0.0.1:{port_number}/{state['panel_path']}/")
+    if not authorization:
+        return
+    print("登录官方面板后，在设置的 API Token 页面创建短期 Token。")
+    if guided:
+        print("本向导会在当前会话等待 Token，授权后直接继续证书和批量部署。")
+    else:
+        print("可从主菜单查看初始管理员，随后选择「继续部署 / 批量新增」。")
+
+
+class PanelHTTPS(urllib.request.HTTPSHandler):
+    def __init__(self,address):
+        super().__init__(context=ssl.create_default_context())
+        self.address=address
+
+    def https_open(self,request):
+        def connect(host,**options):
+            conn=http.client.HTTPSConnection(host,**options)
+            conn._create_connection=lambda destination,timeout,source: socket.create_connection((self.address,destination[1]),timeout,source)
+            return conn
+        return self.do_open(connect,request,context=self._context)
+
+
+def panel_origin(state):
+    host_name=state.get("native_admin",{}).get("host")
+    scheme="https" if host_name else "http"
+    return f"{scheme}://{url_host(host_name or '127.0.0.1')}:{state['panel_port']}"
+
+
+def panel_opener(state,*,cookies=False,address=None):
+    handlers=[urllib.request.ProxyHandler({}),NoRedirect()]
+    if state.get("native_admin"):
+        handlers.append(PanelHTTPS(address or "127.0.0.1"))
+    if cookies:
+        handlers.append(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    return urllib.request.build_opener(*handlers)
+
+
+def panel_error(route,status,message=None):
+    # The upstream msg can echo arbitrary config, links or credentials. Only show known literal fragments.
+    safe_errors=("invalid token","invalid login","unknown action","invalid character",
+                 "UNIQUE constraint failed","record not found","database is locked",
+                 "missing or invalid parameter","address already in use","permission denied")
+    message=message if isinstance(message,str) else ""
+    reason=next((item for item in safe_errors if item.lower() in message.lower()),"官方详细消息未公开")
+    return Stop(f"S-UI {route.split('?')[0]}，HTTP {status}，{reason}。请在官方面板核对授权、失败对象及本机日志。")
+
+
+class Panel:
+    def __init__(self,state,*,use_initial=False,token=None):
+        verify_sui_version()
+        self.state = state
+        self.origin=panel_origin(state)
+        prefix=f"{self.origin}/{state['panel_path']}/"
+        if use_initial and (credentials:=initial_admin_record()):
+            try:
+                name,password=credentials
+                self.client=panel_opener(state,cookies=True)
+                self.token=None
+                self.base=prefix+"api/"
+                self.call("login",{"user":name,"pass":password})
+                self.call("settings")
+                return
+            except (Stop,ValueError,OSError):
+                print("初装账号未通过官方回环登录。请使用现有管理员生成一次短期 Token。")
+        if use_initial:
+            panel_info(state,guided=True)
+        self.base=prefix+"apiv2/"
+        self.client=panel_opener(state)
+        if token:
+            self.token=token
+            self.call("settings")
+            return
+        while True:
+            self.token = getpass.getpass("请粘贴官方 S-UI API Token（不回显，空白取消）：").strip()
+            if not self.token:
+                raise Stop("已取消官方 API 授权。")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{24,100}",self.token):
+                print("Token 格式不正确，请重试。")
+                continue
+            try:
+                self.call("settings")
+                return
+            except Stop as exc:
+                print(exc)
+                if not confirm("保留参数，重试官方 API Token"):
+                    raise
+
+    def call(self, route, form=None, *, upload=None):
+        headers={"Token":self.token} if self.token else {"Origin":self.origin}
+        body=urllib.parse.urlencode(form).encode() if form is not None else None
+        if upload is not None:
+            boundary=secrets.token_hex(18)
+            headers["Content-Type"]="multipart/form-data; boundary="+boundary
+            prefix=f'--{boundary}\r\nContent-Disposition: form-data; name="db"; filename="backup.db"\r\nContent-Type: application/octet-stream\r\n\r\n'
+            body=prefix.encode()+upload+f"\r\n--{boundary}--\r\n".encode()
+        request = urllib.request.Request(self.base+route,data=body,headers=headers)
+        status="未收到响应"
+        try:
+            with self.client.open(request,timeout=18) as response:
+                status=response.status
+                raw = response.read(12 * 1024**2 + 1)
+                if len(raw) > 12 * 1024**2:
+                    raise Stop("S-UI API 返回数据过大。")
+                payload = json.loads(raw)
+        except urllib.error.HTTPError as error:
+            with error:
+                try:
+                    payload=json.loads(error.read(16385))
+                except (ValueError,OSError):
+                    payload={}
+            raise panel_error(route,error.code,payload.get("msg") if isinstance(payload,dict) else None) from None
+        except (OSError,ValueError):
+            raise panel_error(route,status) from None
+        if not isinstance(payload,dict) or payload.get("success") is not True:
+            raise panel_error(route,status,payload.get("msg") if isinstance(payload,dict) else None)
+        return payload.get("obj")
+
+    def put(self, object_name, action, doc, client=None):
+        form={"object":object_name,"action":action,"data":json.dumps(doc,ensure_ascii=False)}
+        if client is not None:
+            form["initUsers"]=str(client)
+        try:
+            return self.call("save",form)
+        except Stop as error:
+            raise Stop(f"官方对象 {object_name} / {action} 失败：{error}") from None
+
+    def rows(self, object_name):
+        data=self.call(object_name)
+        if isinstance(data,dict): return data.get(object_name) or []
+        return data or []
+
+    def inbound(self, identifier):
+        found=self.call(f"inbounds?id={int(identifier)}")["inbounds"]
+        if len(found)!=1:
+            raise Stop("无法唯一确认 S-UI 入站。")
+        return found[0]
+
+
+def assert_ok_host(operation_list, *, name):
+    result = operation(operation_list, name=name, check=False)
+    if result.returncode != 0:
+        raise Stop(name + "失败。")
+    return result.stdout
+
+
+def check_tls(chain, key, domain):
+    try:
+        data=chain.read_bytes()
+        key_data=key.read_bytes()
+    except OSError as exc:
+        raise Stop("无法读取证书或私钥文件。") from exc
+    if len(data)>300000 or len(key_data)>20000:
+        raise Stop("证书或私钥大小异常。")
+    blocks=PEM_RE.findall(data)
+    if not blocks:
+        raise Stop("没有找到 PEM 格式的证书。")
+    with tempfile.TemporaryDirectory(prefix="viazen-tls-") as temp:
+        leaf=Path(temp)/"leaf.crt"
+        leaf.write_bytes(blocks[0]+b"\n")
+        intermediate=Path(temp)/"chain.crt"
+        intermediate.write_bytes(b"\n".join(blocks[1:])+b"\n")
+        alternative=assert_ok_host(["openssl","x509","-in",leaf,"-noout","-ext","subjectAltName"],name="检查证书 SAN")
+        identity=ip_identity(domain)
+        if not identity and b"DNS:" not in alternative:
+            raise Stop("证书需要匹配的 DNS SAN。")
+        if identity and b"IP Address:" not in alternative:
+            raise Stop("证书需要匹配的 IP SAN。")
+        verify_flag="-verify_ip" if identity else "-verify_hostname"
+        opts=["-untrusted",intermediate] if len(blocks)>1 else []
+        assert_ok_host(["openssl","verify","-CApath","/etc/ssl/certs","-purpose","sslserver",verify_flag,domain,*opts,leaf],name="证书链和服务身份检查")
+        assert_ok_host(["openssl","x509","-in",leaf,"-checkend","86400","-noout"],name="有效期检查")
+        cert_pub=assert_ok_host(["openssl","x509","-in",leaf,"-noout","-pubkey"],name="读取证书公钥")
+        key_pub=assert_ok_host(["openssl","pkey","-in",key,"-passin","pass:","-pubout"],name="读取私钥公钥")
+        if cert_pub!=key_pub:
+            raise Stop("证书与私钥不匹配。")
+    return data,key_data
+
+
+def sui_tls_directory(directory):
+    account=pwd.getpwnam(ACCOUNT)
+    if directory.is_symlink() or (directory.exists() and
+            (not directory.is_dir() or directory.stat().st_uid!=0 or directory.stat().st_mode&0o022)):
+        raise Stop("项目证书目录归属或权限异常，已停止。")
+    directory.mkdir(mode=0o750,exist_ok=True)
+    os.chown(directory,0,account.pw_gid)
+    directory.chmod(0o750)
+    return account.pw_gid
+
+
+def verify_sui_tls_access(cert,key):
+    for path in (cert,key):
+        if operation(["runuser","-u",ACCOUNT,"--","test","-r",path],check=False).returncode:
+            raise Stop("S-UI 服务用户无法读取项目证书或私钥。请核对属组及父目录的访问权限。")
+
+
+def copy_tls(state,data,key_data):
+    gid=sui_tls_directory(CERTS)
+    cert=CERTS/"fullchain.pem"
+    key=CERTS/"privkey.pem"
+    for path,content in ((cert,data),(key,key_data)):
+        atomic(path,content,0o640)
+        os.chown(path,0,gid)
+    verify_sui_tls_access(cert,key)
+    return cert,key
+
+
+def cloudflare(token, method, path, doc=None, *, missing_ok=False):
+    req=urllib.request.Request("https://api.cloudflare.com/client/v4/"+path,method=method,
+        data=json.dumps(doc).encode() if doc is not None else None,
+        headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+    try:
+        with opener.open(req,timeout=12) as response:
+            data=json.loads(response.read(1024**2))
+    except urllib.error.HTTPError as exc:
+        status=exc.code
+        if status==404 and method=="GET" and missing_ok:
+            return None
+        hint={400:"请求无效或记录冲突",401:"认证失败，请核对 Token 是否有效或过期",
+              403:"权限不足或不符合 Token 的访问限制",404:"区域或记录不存在，或授权不可见",
+              429:"请求过于频繁，请稍后重试"}.get(status,"服务暂时无法处理请求")
+        error=CloudflareAuthorization if status in (401,403) else Stop
+        raise error(f"Cloudflare HTTP {status}：{hint}。") from None
+    except OSError:
+        raise Stop("连接 Cloudflare 超时或网络不可达。") from None
+    except ValueError:
+        raise Stop("Cloudflare 返回内容无法解析。") from None
+    if data.get("success") is not True:
+        raise Stop("Cloudflare 拒绝操作，请核对 Zone Read 和限区域 DNS Edit。")
+    return data["result"]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*_):
+        return None
+
+
+def protect_domain(name):
+    # The reserved business zone and all its descendants are blocked without publishing its name.
+    restricted = "765cd4a0cf582c5abf7bfb9dd3ce3cb626222ec9e4dd81c0ba7deb08efb58b8d"
+    parts = name.split(".")
+    if any(hashlib.sha256(".".join(parts[i:]).encode()).hexdigest() == restricted for i in range(len(parts)-1)):
+        raise Stop("该业务域名及其子域不允许由 ViaZen 管理。")
+
+
+def cloud_nets():
+    try:
+        opener=urllib.request.build_opener(NoRedirect(),urllib.request.ProxyHandler({}))
+        with opener.open("https://api.cloudflare.com/client/v4/ips",timeout=15) as response:
+            data=response.read(16385)
+        if len(data)>16384:
+            raise ValueError("oversized public endpoint response")
+        official=json.loads(data)
+        if not isinstance(official,dict) or official.get("success") is not True:
+            raise ValueError("unsuccessful public endpoint")
+        listed=official["result"]
+    except (OSError,ValueError,KeyError) as exc:
+        raise Stop("无法读取 Cloudflare 官方公开回源地址表。现有直连保持可用。") from exc
+    result = {}
+    for family in (4, 6):
+        try:
+            nets=[ipaddress.ip_network(text) for text in listed[f"ipv{family}_cidrs"]]
+        except (ValueError,KeyError,TypeError) as exc:
+            raise Stop("Cloudflare 官方地址表格式不符合预期。") from exc
+        if not nets or len(nets) > 128 or any(
+                n.version != family or not n.is_global or n.prefixlen < (12 if family == 4 else 24)
+                for n in nets):
+            raise Stop("Cloudflare 官方回源网段无法验证。")
+        result[f"net{family}"] = [str(n) for n in nets]
+    return result
+
+
+def dns_response(resolver,domain,kind):
+    client=urllib.request.build_opener(NoRedirect(),urllib.request.ProxyHandler({}))
+    query=urllib.parse.urlencode({"name":domain,"type":kind})
+    request=urllib.request.Request(resolver+"?"+query,headers={"Accept":"application/dns-json"})
+    with client.open(request,timeout=3) as response:
+        data=json.loads(response.read(65537))
+    if data.get("Status") not in (0,3) or data.get("TC"):
+        raise Stop("DNS 服务失败或当前无完整答案。")
+    return data
+
+
+def soa_negative_ttl(rows):
+    valid=[]
+    for row in rows:
+        if row.get("type")==6:
+            try:
+                valid.append(max(0,min(int(row["TTL"]),int(row["data"].split()[-1]))))
+            except (ValueError,KeyError,TypeError,IndexError):
+                continue
+    return min(valid,default=0)
+
+
+def public_dns_snapshot(resolver,domain):
+    addresses=set()
+    ttls=[]
+    negatives=[]
+    nxdomain=False
+    for kind,family in ((1,4),(28,6)):
+        data=dns_response(resolver,domain,kind)
+        rows=[row for row in data.get("Answer",[]) if row["type"]==kind]
+        if not rows:
+            negatives.append((family,soa_negative_ttl(data.get("Authority",[]))))
+        for row in rows:
+            address=ipaddress.ip_address(row["data"])
+            if address.version!=family:
+                raise Stop("公共 DNS 地址类型不匹配。")
+            addresses.add(str(address))
+            ttls.append(int(row["TTL"]))
+        nxdomain |= data["Status"]==3
+    return addresses,min(ttls,default=0),dict(negatives),nxdomain
+
+
+def public_dns_addresses(resolver,domain):
+    addresses,_,_,nxdomain=public_dns_snapshot(resolver,domain)
+    if nxdomain:
+        raise Stop("公共递归 DNS 返回 NXDOMAIN（域名不存在）。")
+    return addresses
+
+
+def authority_servers(zone):
+    answer_sets=[]
+    for resolver in PUBLIC_DNS_RESOLVERS:
+        data=dns_response(resolver,zone,2)
+        answer_sets.append({host(row["data"].rstrip(".")) for row in data.get("Answer",[])
+                            if row["type"]==2 and row["name"].lower().rstrip(".")==zone})
+    if answer_sets[0]!=answer_sets[1] or not 1<=len(answer_sets[0])<=8:
+        raise Stop("公共递归对区域 NS 的委派尚未一致。")
+    result={}
+    for name in sorted(answer_sets[0]):
+        ips=dns_addresses(name)
+        if not ips:
+            ips=public_dns_addresses(PUBLIC_DNS_RESOLVERS[0],name)
+        if not ips:
+            raise Stop(f"权威服务器 {name} 无法解析。")
+        result[name]=sorted(ips,key=lambda ip:(ipaddress.ip_address(ip).version,ip))
+    return result
+
+
+def authoritative_dns(server_ips,domain):
+    values=set()
+    ttls=[]
+    cname=False
+    for kind in ("A","AAAA"):
+        for addr in server_ips[:2]:
+            try:
+                reply=subprocess.run(["dig","@"+addr,domain+".",kind,"+norecurse","+time=2","+tries=1",
+                                      "+noall","+comments","+answer"],capture_output=True,text=True,timeout=4)
+            except subprocess.TimeoutExpired:
+                continue
+            flags=re.search(r"^;; flags: ([^;]+);",reply.stdout,re.M)
+            status=re.search(r"status: (NOERROR|NXDOMAIN),",reply.stdout)
+            if reply.returncode==0 and flags and status and "aa" in flags[1].split():
+                break
+        else:
+            raise Stop("权威查询超时、被转介或未返回权威答案。")
+        for row in reply.stdout.splitlines():
+            fields=row.split()
+            if len(fields)!=5 or fields[0].lower().rstrip(".")!=domain or fields[2]!="IN":
+                continue
+            if fields[3]==kind:
+                values.add(str(ipaddress.ip_address(fields[4])))
+                ttls.append(int(fields[1]))
+            elif fields[3]=="CNAME":
+                cname=True
+    return values,min(ttls,default=0),cname
+
+
+def verify_edge_dns(domain,nets,*,wait=True):
+    networks = [ipaddress.ip_network(n) for family in nets.values() for n in family]
+    def edge(values):
+        return bool(values) and all(any(ipaddress.ip_address(address) in n for n in networks) for address in values)
+    return verify_dns_match(domain,edge,"代理记录须解析到 Cloudflare 官方边缘网段。",wait=wait)
+
+
+def dns_plan(state, roles):
+    result = {}
+    uses={}
+    for role in roles:
+        if role=="panel":
+            name=state["wizard"]["admin"]["host"]
+        elif role=="store-admin":
+            name=(state.get("migration_hosts") or {}).get("store-admin") or store_admin_host(state)
+        elif role=="aggregate":
+            name=(state.get("migration_hosts") or {}).get("aggregate") or (state.get("wizard",{}).get("aggregate") or {}).get("host")
+            if not name:
+                raise Stop("未指定正式聚合目标域名。")
+        else:
+            name = sub_host(state) if role == "subscription" else ingress(state,role)["host"]
+        protect_domain(name)
+        orange=role=="cdn" or (role=="subscription" and state.get("subscription_front")=="cdn")
+        if role == "tunnel":
+            uuid_text = ingress(state,role)["tunnel"]
+            targets=[("CNAME",uuid_text+".cfargotunnel.com")]
+            orange=True
+        else:
+            store_net=(state.get("store_admin") or {}).get("network") or (state.get("wizard",{}).get("store_admin") or {}).get("network")
+            if role=="store-admin" and store_net and not ipv4_enabled(state):
+                raise Stop("纯 IPv6 主机不支持 IPv4 来源白名单，请改用独立密码或 SSH 管理。")
+            primary_only=(orange or
+                          (role=="store-admin" and (bool(store_net) or not ipv6_enabled(state))) or
+                          (role=="panel" and (state.get("wizard",{}).get("admin") or {}).get("kind")!="native"))
+            addresses=(state["address"],) if primary_only else selected_addresses(state)
+            targets=[("AAAA" if ":" in address else "A",address) for address in addresses]
+        records=[{"name":name,"type":kind,"content":content,"proxied":orange} for kind,content in targets]
+        if name in result and result[name]!=records:
+            raise Stop("入口不能共用条件冲突的 DNS 记录。")
+        result[name]=records
+        uses.setdefault(name,set()).add(role)
+    for name,records in result.items():
+        comment="ViaZen "+state["label"]+" | "+",".join(sorted(uses[name]))
+        if identity:=state.get("server_identity"):
+            comment+=" | host:"+identity
+        for record in records:
+            record["comment"]=comment
+    return [record for records in result.values() for record in records]
+
+
+def cf_route(zone, token):
+    protect_domain(zone)
+    zones=cloudflare(token,"GET","zones?"+urllib.parse.urlencode({"name":zone,"status":"active"}))
+    if len(zones)!=1 or zones[0].get("name")!=zone or not re.fullmatch(r"[0-9a-f]{32}",zones[0].get("id","")):
+        raise Stop("无法唯一确认指定 Cloudflare 区域。")
+    return "zones/"+zones[0]["id"]+"/dns_records"
+
+
+def record_matches(existing, wanted):
+    if (existing.get("type")!=wanted["type"] or existing.get("name")!=wanted["name"] or
+            existing.get("proxied") is not wanted["proxied"]):
+        return False
+    actual=str(existing.get("content"))
+    content=wanted["content"]
+    if wanted["type"] in ("A","AAAA"):
+        address=ip_identity(content)
+        return address is not None and address==ip_identity(actual)
+    return actual.rstrip(".").lower()==content.rstrip(".").lower()
+
+
+def dns_api_plan(zone, records, token, *, write, allow_missing=False, legacy_ids=None, confirm_legacy=False):
+    protect_domain(zone)
+    grouped={}
+    for expected in records:
+        name,kind=expected["name"],expected["type"]
+        protect_domain(name)
+        if not name.endswith("."+zone) or name.split(".")[0] in {"www","mail","smtp","imap","pop","autodiscover"}:
+            raise Stop("只允许操作明确指定区域中的节点子域名。")
+        group=grouped.setdefault(name,{})
+        if kind not in {"A","AAAA","CNAME"} or kind in group or group and (kind=="CNAME" or "CNAME" in group):
+            raise Stop(f"{name} 的 DNS 计划包含不兼容或重复记录。")
+        group[kind]=expected
+    route=cf_route(zone,token)
+    checked={}
+    missing=[]
+
+    def slot(name,kind):
+        return name if len(grouped[name])==1 else name+"/"+kind
+
+    def authorized(actual,expected):
+        if not record_matches(actual,expected):
+            return False
+        marker=dns_identity(expected)
+        if not marker:
+            return True
+        found=dns_identity(actual)
+        return found==marker or (not found and bool(actual.get("id")) and
+                                 (not write and confirm_legacy or legacy_ids is not None
+                                  and actual["id"] in (legacy_ids.get(slot(expected["name"],expected["type"])),
+                                                       legacy_ids.get(expected["name"]))))
+
+    def read_group(name):
+        query="?"+urllib.parse.urlencode({"name":name,"per_page":100})
+        matches=cloudflare(token,"GET",route+query)
+        found={}
+        for actual in matches:
+            kind=actual.get("type")
+            if kind in found or kind not in grouped[name] or not authorized(actual,grouped[name][kind]):
+                raise Stop(f"{name} 的 DNS 类型、目标、代理状态或归属与部署计划冲突。")
+            found[kind]=actual.get("id")
+        return found
+
+    for name,group in grouped.items():
+        found=read_group(name)
+        for kind,record in group.items():
+            if kind in found:
+                checked[slot(name,kind)]=found[kind]
+                print(name,kind,"现有记录一致。")
+            elif write or allow_missing:
+                missing.append(record)
+            else:
+                raise Stop(f"{name} 缺少计划中的 {kind} 记录。")
+    if not write:
+        return checked
+    added=[]
+    try:
+        for record in missing:
+            name,kind=record["name"],record["type"]
+            if kind in read_group(name):
+                continue
+            made=cloudflare(token,"POST",route,dict(record,ttl=1 if record["proxied"] else 300))
+            identifier=made.get("id","")
+            if not re.fullmatch(r"[a-f0-9]{32}",identifier):
+                raise Stop("Cloudflare 未返回可核对的新增记录编号。")
+            added.append((identifier, record))
+            actual=cloudflare(token,"GET",route+"/"+identifier)
+            if not record_matches(actual,record) or ("comment" in record and actual.get("comment")!=record["comment"]):
+                raise Stop("新增记录未通过回读验证。")
+            if read_group(name).get(kind)!=identifier:
+                raise Stop(f"{name} {kind} 出现并发记录，正在撤回本次创建的记录。")
+            print(name,kind,"创建并回读一致。")
+        for name,group in grouped.items():
+            if set(read_group(name))!=set(group):
+                raise Stop(f"{name} 的最终 DNS 回读缺少计划中的记录。")
+    except (Stop,OSError,KeyboardInterrupt):
+        for identifier,expected in reversed(added):
+            try:
+                actual=cloudflare(token,"GET",route+"/"+identifier)
+                if record_matches(actual,expected) and actual.get("comment")==expected.get("comment"):
+                    cloudflare(token,"DELETE",route+"/"+identifier)
+                    print(expected["name"],"本次新增记录已撤回。")
+            except (Stop,OSError):
+                print(expected["name"],"未能撤回，请在 Cloudflare 核对。")
+        raise
+
+
+def dns_workflow(state, roles):
+    records=dns_plan(state,roles)
+    for record in records:
+        print(record["name"],record["type"],record["content"],"橙云" if record["proxied"] else "灰云")
+    choice=ask("DNS 方式 1 手动，2 Cloudflare 校验并创建缺失记录，0 返回",1)
+    if choice=="1":
+        print("请按上述计划手动解析。脚本不会更改已有 DNS。")
+        return
+    if choice!="2":
+        raise Stop("已取消 DNS 操作。")
+    zone=host(state.get("zone") or ask("授权 Cloudflare DNS 区域"))
+    protect_domain(zone)
+    if not confirm(f"授权在 {zone} 仅创建上述缺少的节点记录"):
+        raise Stop("已取消 DNS 操作。")
+    return apply_dns_retry(zone,records)
+
+
+CF_SESSION_TOKENS={}
+
+
+def apply_dns_retry(zone,records,token="",*,legacy_ids=None):
+    while True:
+        token=token or cloudflare_token(zone)
+        try:
+            dns_api_plan(zone,records,token,write=True,legacy_ids=legacy_ids)
+            CF_SESSION_TOKENS[zone]=token
+            return token
+        except Stop as exc:
+            print(exc)
+            if isinstance(exc,CloudflareAuthorization):
+                CF_SESSION_TOKENS.pop(zone,None)
+                token=""
+            if not confirm("保留当前计划，重试 Cloudflare"):
+                raise Stop("DNS 尚未完成，可从向导续接。") from None
+
+
+def cloudflare_token(zone=""):
+    if zone and zone in CF_SESSION_TOKENS:
+        return CF_SESSION_TOKENS[zone]
+    while True:
+        value=getpass.getpass("限目标区域的 Cloudflare Token（不回显，空白取消）：").strip()
+        if not value:
+            raise Stop("已取消 Cloudflare 授权。")
+        if re.fullmatch(r"[A-Za-z0-9_-]{25,120}",value):
+            return value
+        print("Token 格式错误，请重新输入。")
+
+
+def require_cloudflare_edge_settings(zone,token,*,hostname="",websockets=False,configure=False):
+    base=cf_route(zone,token).rsplit("/",1)[0]
+    route=base+"/settings/"
+    try:
+        ssl_mode=cloudflare(token,"GET",route+"ssl").get("value")
+        websocket_mode=cloudflare(token,"GET",route+"websockets").get("value") if websockets else None
+    except CloudflareAuthorization as exc:
+        CF_SESSION_TOKENS.pop(zone,None)
+        raise CloudflareAuthorization(f"{exc} CDN 预检需要此区域的 Zone Settings Read（区域设置读取）；直连继续保留。") from None
+    strict=ssl_mode=="strict"
+    conflicting=False
+    rules=None
+    endpoint=base+"/rulesets/phases/http_config_settings/entrypoint"
+    if hostname:
+        protect_domain(hostname)
+        if not hostname.endswith("."+zone):
+            raise Stop("代理主机名不属于授权 Cloudflare 区域。")
+        try:
+            rules=cloudflare(token,"GET",endpoint,missing_ok=True)
+        except CloudflareAuthorization as exc:
+            CF_SESSION_TOKENS.pop(zone,None)
+            raise CloudflareAuthorization(f"{exc} 核对主机名专用严格规则还需要此区域的 Config Settings Read（配置规则读取）。") from None
+        for rule in (rules or {}).get("rules",[]):
+            if not rule.get("enabled",True) or rule.get("action")!="set_config":
+                continue
+            setting=(rule.get("action_parameters") or {}).get("ssl")
+            if not setting:
+                continue
+            expression=rule.get("expression","").strip().removeprefix("(").removesuffix(")").strip()
+            match=re.fullmatch(r'http\.host\s+eq\s+"([a-z0-9.-]+)"',expression)
+            if match and match[1]==hostname:
+                strict=setting=="strict"
+                conflicting |= not strict
+            elif not match:
+                conflicting=True
+                if setting!="strict":
+                    strict=False
+    if configure and hostname and not strict and not conflicting and (not websockets or websocket_mode=="on"):
+        rule={"action":"set_config","action_parameters":{"ssl":"strict"},
+              "expression":f'http.host eq "{hostname}"',"description":f"ViaZen strict origin for {hostname}",
+              "enabled":True}
+        try:
+            if rules is None:
+                cloudflare(token,"POST",base+"/rulesets",{"name":"Configuration rules","kind":"zone",
+                           "phase":"http_config_settings","rules":[rule]})
+            elif re.fullmatch(r"[a-f0-9]{32}",rules.get("id","")):
+                cloudflare(token,"POST",base+"/rulesets/"+rules["id"]+"/rules",rule)
+            else:
+                raise Stop("Cloudflare 未返回可核对的配置规则集编号。")
+        except CloudflareAuthorization as exc:
+            raise CloudflareAuthorization(f"{exc} 自动新增主机名规则需要目标区域 Config Settings Write。") from None
+        require_cloudflare_edge_settings(zone,token,hostname=hostname,websockets=websockets)
+        print("Cloudflare 已回读该主机名的 Full (strict) 专用规则。")
+        return
+    missing=[]
+    if not strict:
+        missing.append("区域或该主机名尚未验证为 Full (strict)")
+        if conflicting:
+            missing.append("有可能影响该主机名的既有 SSL 规则，需人工核对")
+    if websockets and websocket_mode!="on":
+        missing.append("区域 WebSocket 尚未启用")
+    if missing:
+        raise PrerequisitePending("Cloudflare CDN 条件待处理："+ "；".join(missing)+"。核对后从菜单 01 续接。")
+
+
+def check_cloudflare_token(zone,token,*,cdn=False):
+    if not token:
+        return
+    try:
+        info=cloudflare(token,"GET","user/tokens/verify")
+        if isinstance(info,dict) and info.get("status")=="active":
+            expires=info.get("expires_on") or "未返回截止时间"
+            print("Cloudflare Token 状态有效，截止时间",expires)
+        else:
+            print("Cloudflare Token 状态未确认，请核对生效时段、过期时间和来源 IP 限制。")
+    except Stop:
+        print("未能从个人 Token 接口核对状态。继续用目标区域的实际只读调用验证。")
+    cf_route(zone,token)
+    print(f"目标区域 {zone} 可读取。部署所需最小 Token 权限清单：")
+    print("  Zone → Zone → Read（查询目标区域编号，已通过本次读取）")
+    print("  1) Zone → DNS → Edit（DNS 记录自动创建与核验）")
+    if cdn:
+        print("  2) Zone → Zone Settings → Read（核对区域 SSL 与 WebSocket 状态）")
+        print("  3) Zone → Config Settings → Read（核对 CDN 主机名专用 Full (strict) 规则）")
+        print("  4) Zone → Config Settings → Edit（仅当区域非全局 Full (strict) 且需自动补建主机名规则时需要）")
+    print("说明：写权限仅在实际写入时由 Cloudflare 验证；若来源 IP 限制已开启，请确保包含当前 VPS 公网 IP。")
+
+
+def check_planned_cdn(state,token,*,configure=False):
+    zone=state["zone"]
+    entry=ingress(state,"cdn")
+    if not zone or not entry:
+        raise Stop("请先确认 Cloudflare 区域及 CDN 主机名。")
+    require_cloudflare_edge_settings(zone,token,hostname=entry["host"],websockets=True,configure=configure)
+
+
+def check_subscription_edge(name,address,zone,p,dns_token=""):
+    if p not in CDN_PORTS and p!=443:
+        raise Stop("订阅端口不属于 Cloudflare 支持的 HTTPS 端口。")
+    nets=cloud_nets()
+    addresses=verify_edge_dns(name,nets)
+    token=dns_token or cloudflare_token(zone)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{25,120}",token):
+        raise Stop("橙云订阅须核对代理记录及 Full (strict)。")
+    dns_api_plan(zone,[{"name":name,"type":"A","content":address,"proxied":True}],token,write=False)
+    require_cloudflare_edge_settings(zone,token,hostname=name)
+    return nets,addresses
+
+
+def check_public_subscription(url,addresses):
+    target=urllib.parse.urlsplit(url)
+    ctx=ssl.create_default_context()
+    for address in sorted(addresses,key=lambda value:(ipaddress.ip_address(value).version,value))[:4]:
+        try:
+            with socket.create_connection((address,target.port or 443),timeout=5) as raw:
+                with ctx.wrap_socket(raw,server_hostname=target.hostname) as conn:
+                    request=f"GET {target.path} HTTP/1.1\r\nHost: {target.netloc}\r\nConnection: close\r\n\r\n"
+                    conn.sendall(request.encode("ascii"))
+                    with contextlib.closing(http.client.HTTPResponse(conn)) as reply:
+                        reply.begin()
+                        if (reply.status!=200 or
+                                "no-store" not in reply.headers.get("Cache-Control","").lower() or
+                                reply.headers.get("CF-Cache-Status","").upper() in {"HIT","STALE","UPDATING"} or
+                                reply.headers.get("Content-Type","").lower().split(";")[0].strip() in
+                                {"text/html","application/json","application/problem+json"}):
+                            raise Stop("公网订阅未通过下载或私密缓存校验。")
+                        body=reply.read(8*1024**2+1)
+                        if len(body)>8*1024**2:
+                            raise Stop("公网订阅正文超出检查上限。")
+                        check_uri_body(body)
+                        return
+        except (OSError,http.client.HTTPException):
+            continue
+    raise Stop("订阅无法通过已验证的入口地址下载，私密 URL 已隐藏。")
+
+
+def check_direct_subscription(url,addresses):
+    for address in addresses:
+        check_public_subscription(url,[address])
+
+
+def add_dns(state):
+    roles=["direct","subscription"]+list(state.get("ingress",{}))
+    dns_workflow(state,roles)
+
+
+def check_connector(entry):
+    cfg=Path(entry["config"])
+    if not cfg.is_absolute() or not cfg.is_file():
+        raise Stop("缺少已配置的 cloudflared 本地 JSON。")
+    config=json.loads(cfg.read_text())
+    if config.get("tunnel")!=entry["tunnel"]:
+        raise Stop("本地连接器 JSON 的 Tunnel UUID 不匹配。")
+    rules=config.get("ingress",[])
+    exact=[rule for rule in rules if rule.get("hostname")==entry["host"]]
+    if len(exact)!=1 or exact[0].get("service")!=f"https://127.0.0.1:{entry['port']}" or exact[0].get("path"):
+        raise Stop("命名 Tunnel 缺少该独立域名到预定回环 HTTPS 端口的精确路由。")
+    for rule in rules[:rules.index(exact[0])]:
+        hostname=rule.get("hostname", "")
+        if not hostname or (hostname.startswith("*.") and entry["host"].endswith(hostname[1:])):
+            raise Stop("在精确 Tunnel 路由前存在会优先匹配的路由。")
+    options={**config.get("originRequest",{}),**exact[0].get("originRequest",{})}
+    if options.get("noTLSVerify") is True or options.get("originServerName")!=entry["host"] or options.get("matchSNItoHost"):
+        raise Stop("Tunnel 回源必须验证证书并使用匹配的 originServerName。")
+    if not active("cloudflared.service"):
+        raise Stop("已配置的 cloudflared.service 未运行。")
+    pid=int(output(["systemctl","show","cloudflared.service","-p","MainPID","--value"]))
+    if pid<2:
+        raise Stop("未发现实际运行的 cloudflared 进程。")
+    argv=Path(f"/proc/{pid}/cmdline").read_bytes().decode().split("\0")
+    paths=[arg.partition("=")[2] for arg in argv if arg.startswith("--config=")]
+    paths += [argv[i+1] for i,arg in enumerate(argv[:-1]) if arg=="--config"]
+    if paths!=[str(cfg)] or Path(argv[0]).name!="cloudflared":
+        raise Stop("正在运行的连接器与指定 JSON 路径不一致。")
+    metrics=config.get("metrics","")
+    if not re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}",metrics):
+        raise Stop("连接器配置需设置独立的回环 metrics。")
+    with urllib.request.build_opener(NoRedirect(), urllib.request.ProxyHandler({})).open("http://"+metrics+"/ready",timeout=6) as reply:
+        if reply.status!=200:
+            raise Stop("连接器尚未准备就绪。")
+
+
+def subscription(state,name,mode=None,*,external=False,reject=False,user_agent="ViaZen/1.1.1",connect_address="127.0.0.1",headers=None):
+    domain=sub_host(state)
+    address=url_host(domain)
+    url=f"https://{address}:{state['sub_port']}/{state['sub_path']}/{urllib.parse.quote(name,safe='')}"
+    suffix="?format="+mode if mode in ("clash","json","happ") else ""
+    if external:
+        return url+suffix
+    raw = socket.create_connection((connect_address,state["sub_port"]),timeout=8)
+    try:
+        with ssl.create_default_context().wrap_socket(raw,server_hostname=domain) as conn:
+            request=(
+                f"GET /{state['sub_path']}/{urllib.parse.quote(name,safe='')}{suffix} HTTP/1.1\r\n"
+                f"Host: {address}:{state['sub_port']}\r\nUser-Agent: {user_agent}\r\nConnection: close\r\n\r\n"
+            )
+            conn.sendall(request.encode("ascii"))
+            response=http.client.HTTPResponse(conn)
+            response.begin()
+            if reject:
+                if response.status not in (400,403,404):
+                    raise Stop("未授权请求未被明确拒绝。")
+                return b""
+            if response.status!=200:
+                raise Stop(f"官方订阅返回 HTTP {response.status}。请核对客户端状态及私密订阅地址。")
+            if "no-store" not in (response.getheader("Cache-Control") or "").lower():
+                raise Stop("官方订阅响应缺少私密缓存控制。")
+            if not (response.getheader("Content-Type") or "").lower().startswith("text/plain"):
+                raise Stop("官方订阅未返回预期的文本类型。")
+            if headers is not None:
+                headers.update({field:bool(response.getheader(field)) for field in
+                                ("Profile-Title","Subscription-Userinfo","Profile-Update-Interval","Profile-Web-Page-Url")})
+            result=response.read(8*1024**2+1)
+            if len(result)>8*1024**2:
+                raise Stop("订阅响应过大。")
+            return result
+    finally:
+        raw.close()
+
+
+def settings(panel,state,cert,key):
+    expected={"webListen":direct_listen(state) if state.get("native_admin") else "127.0.0.1","subListen":direct_listen(state),"subDomain":sub_host(state),
+              "subCertFile":str(cert),"subKeyFile":str(key),"subEncode":"true",
+              "subCustomHeaders":"Cache-Control: private, no-store\nReferrer-Policy: no-referrer"}
+    if state.get("node_naming"):
+        expected["subRemarkPrefix"]="false"
+    existing=panel.call("settings")
+    if any(existing.get(name)!=value for name,value in expected.items()):
+        if state.get("public"):
+            raise Stop("现有订阅服务与 ViaZen 记录不一致，请先核对面板。不会因新增入口重写或重启现有服务。")
+        panel.put("settings","edit",expected)
+        if any(panel.call("settings").get(name)!=value for name,value in expected.items()):
+            raise Stop("官方订阅监听、证书或响应头的回读未通过。")
+        operation(["systemctl","restart","s-ui.service"],name="应用面板与 HTTPS 订阅设置")
+        for _ in range(20):
+            try:
+                panel.call("settings")
+                break
+            except Stop:
+                time.sleep(.3)
+        else:
+            raise Stop("S-UI 重启后未就绪。")
+
+
+def base_tls(state, cert, key):
+    names=sorted({state["domain"],sub_host(state)})
+    for domain in names:
+        data=check_tls(cert,key,domain)
+    return data
+
+
+def certbot_version(executable):
+    if not executable or not Path(executable).is_file():
+        return ()
+    found=re.search(r"certbot\s+(\d+)\.(\d+)",output([executable,"--version"],timeout=20))
+    return tuple(map(int,found.groups())) if found else ()
+
+
+def apt_candidate(package):
+    report=output(["apt-cache","policy",package],env=dict(os.environ,LC_ALL="C"),timeout=15)
+    match=re.search(r"(?m)^\s*Candidate:\s+(\S+)",report)
+    return match[1] if match and match[1]!="(none)" else ""
+
+
+def certbot_ip_support(binary,minimum):
+    if certbot_version(binary)<minimum:
+        return False
+    help_text=output([binary,"--help","all"],timeout=25)
+    return "--ip-address" in help_text and "--preferred-profile" in help_text
+
+
+def certbot_select(ip_mode,dns,webroot=False):
+    if ip_mode:
+        minimum=(5,4) if webroot else (5,3)
+        for binary in ("/usr/bin/certbot","/snap/bin/certbot"):
+            if certbot_ip_support(binary,minimum):
+                return binary
+        # Prefer the native package when it already advertises IP support.
+        candidate=apt_candidate("certbot")
+        version=re.match(r"(?:\d+:)?(\d+)\.(\d+)",candidate)
+        if version and tuple(map(int,version.groups()))>=minimum and not Path("/usr/bin/certbot").exists():
+            operation(["apt-get","install","-y","--no-install-recommends","certbot"],live=True,timeout=240)
+            if certbot_ip_support("/usr/bin/certbot",minimum):
+                return "/usr/bin/certbot"
+        if not confirm("安装 EFF 签发的 Certbot Snap，原有 Certbot 和证书保持独立"):
+            raise Stop("可用 Certbot 缺少 IP 证书支持。")
+        if not shutil.which("snap"):
+            operation(["apt-get","update"],live=True,timeout=300)
+            operation(["apt-get","install","-y","--no-install-recommends","snapd"],live=True,timeout=300)
+        details=output(["snap","info","certbot"],env=dict(os.environ,LC_ALL="C"),timeout=35)
+        if not re.search(r"(?m)^publisher:[ \t]+Certbot Project \(certbot-eff(?:✓|\*\*)?\)✓?[ \t]*$",details):
+            raise Stop("无法核验 Snap Store 发布账号，未安装。")
+        if not Path("/snap/bin/certbot").exists():
+            operation(["snap","install","certbot","--classic"],live=True,timeout=210)
+        if not certbot_ip_support("/snap/bin/certbot",minimum):
+            raise Stop("签名发行渠道中的 Certbot 未通过 IP 证书能力检查。")
+        return "/snap/bin/certbot"
+    if not Path("/usr/bin/certbot").exists() or dns and not Path("/usr/lib/python3/dist-packages/certbot_dns_cloudflare").exists():
+        packages=["certbot"]+["python3-certbot-dns-cloudflare"]*dns
+        operation(["apt-get","update"],live=True,timeout=300)
+        unavailable=[package for package in packages if not apt_candidate(package)]
+        if unavailable:
+            raise Stop("当前系统已启用的软件源没有 "+ "、".join(unavailable)+"。请核对本发行版官方组件或导入可信证书。")
+        operation(["apt-get","install","-y","--no-install-recommends",*packages],live=True,timeout=240)
+    return "/usr/bin/certbot"
+
+
+@contextlib.contextmanager
+def acme_firewall():
+    if not STATE.is_file():
+        yield
+        return
+    state=current()
+    firewall_conflict()
+    if not state.get("strict_firewall") or 80 in state["strict_firewall"]["extra_tcp"]:
+        yield
+        return
+    unit="viazen-acme-fw-rescue"
+    temporary={**state,"strict_firewall":dict(state["strict_firewall"],extra_tcp=[*state["strict_firewall"]["extra_tcp"],80])}
+    operation(["systemd-run","--unit="+unit,"--on-active=10m","--timer-property=AccuracySec=1s",
+               "/usr/sbin/nft","-f",GUARD],name="准备 TCP 80 定时回退")
+    try:
+        with tempfile.TemporaryDirectory(dir=BASE) as folder:
+            trial=Path(folder)/"acme.nft"
+            atomic(trial,make_guard(temporary))
+            operation(["nft","--check","-f",trial])
+            operation(["nft","-f",trial])
+        yield
+    finally:
+        operation(["nft","-f",GUARD],name="恢复项目持久防火墙规则")
+        operation(["systemctl","stop",unit+".timer"],check=False)
+
+
+def acme_cli(executable):
+    return [executable,"--config-dir",ACME/"config","--work-dir",ACME/"work","--logs-dir",ACME/"logs"]
+
+
+def check_webroot(value,names,*,ipv6=False):
+    root=Path(value)
+    if not root.is_absolute() or root.resolve(strict=True)!=root:
+        raise Stop("Webroot 必须是本机真实绝对目录，不能经过符号链接。")
+    check_dir=root/".well-known/acme-challenge"
+    if not check_dir.is_dir() or check_dir.resolve(strict=True)!=check_dir:
+        raise Stop("请先设置现有 HTTP 服务的 /.well-known/acme-challenge/ 路由和目录。")
+    for directory in (check_dir,*check_dir.parents):
+        status=directory.stat()
+        if status.st_uid!=0 or status.st_mode&0o022:
+            raise Stop("Webroot 路径及父目录须由 root 所有，且普通用户不可写。")
+    token=secrets.token_urlsafe(24)
+    proof=check_dir/token
+    file=proof.open("xb")
+    try:
+        with file:
+            file.write(token.encode())
+            os.fchmod(file.fileno(),0o644)
+        for name in names:
+            literal=ip_identity(name)
+            loopbacks=("::1",) if literal and literal.version==6 else ("127.0.0.1","::1") if ipv6 else ("127.0.0.1",)
+            for loopback in loopbacks:
+                conn=http.client.HTTPConnection(loopback,80,timeout=5)
+                try:
+                    conn.request("GET","/.well-known/acme-challenge/"+token,headers={"Host":url_host(name)})
+                    response=conn.getresponse()
+                    if response.status!=200 or response.read(65)!=token.encode():
+                        raise Stop("现有网站未通过 Webroot 路由实际读取验证，未申请证书。")
+                finally:
+                    conn.close()
+    finally:
+        proof.unlink(missing_ok=True)
+    return root
+
+
+def verify_names(cert,key,names):
+    for identity in names:
+        data=check_tls(cert,key,identity)
+    return data
+
+
+def certificate_material(names, purpose, *, edge=False, email_hint="", dns_token="", automatic=False, ipv6=False):
+    ips=[name for name in names if ip_identity(name)]
+    if ips and (len(ips)!=1 or len(names)!=1 or not ip_identity(ips[0]).is_global):
+        raise Stop("公网 IP 证书当前每张只管理一个已确认 IP。")
+    for name in names:
+        protect_domain(name)
+    default="3" if dns_token and not ips else "2"
+    choice=default if automatic else ask("证书方式 2 智能自动申请；1 高级导入；3 强制 DNS-01；4 现有 HTTP Webroot",default)
+    if choice=="1":
+        cert=Path(ask("证书完整链文件"))
+        key=Path(ask("私钥文件路径"))
+        return verify_names(cert,key,names),"import"
+    if choice not in ("2","3","4") or (choice=="3" and ips) or (choice=="4" and edge):
+        raise Stop("所选验证方式不适用。IP 证书使用公开 HTTP-01。")
+    dns=bool((edge or choice=="3") and not ips)
+    webroot=None
+    if choice=="4":
+        webroot=check_webroot(ask("现有 HTTP 验证路由对应的 Webroot 绝对路径"),names,ipv6=ipv6)
+    elif not dns and 80 in used_ports():
+        raise Stop("TCP 80 已被占用。请使用现有 HTTP Webroot、适用的 DNS-01 或导入证书。")
+    email=email_hint or ask("Let's Encrypt 邮箱")
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",email):
+        raise Stop("请输入有效邮箱。")
+    print("待签发身份", "、".join(names))
+    if not dns:
+        print("请确认公网 TCP 80、NAT 或云安全组实际可达，并确认这些地址由你控制。")
+    if not automatic and not confirm("确认签发和 Let's Encrypt 服务条款"):
+        raise Stop("已取消签发。")
+    executable=certbot_select(bool(ips),dns,bool(webroot))
+    name=purpose+"-"+hashlib.sha256(",".join(names).encode()).hexdigest()[:20]
+    record=ACME/"registry"/(name+".json")
+    live=ACME/"config/live"/name
+    if record.is_file():
+        item=json.loads(record.read_text())
+        if item["names"]!=list(names) or item["purpose"]!=purpose:
+            raise Stop("证书记录不匹配。")
+        return verify_names(live/"fullchain.pem",live/"privkey.pem",names),"acme:"+name
+    auth=[]
+    credential=ACME/"tokens"/(name+".ini")
+    if dns:
+        token=dns_token or cloudflare_token()
+        atomic(credential,"dns_cloudflare_api_token = "+token+"\n")
+        auth=["--dns-cloudflare","--dns-cloudflare-credentials",credential,"--dns-cloudflare-propagation-seconds","60"]
+    elif webroot:
+        auth=["--webroot","--webroot-path",webroot]
+    else:
+        auth=["--standalone","--preferred-challenges","http"]
+        if not (ipv6 or ips and ip_identity(ips[0]).version==6):
+            auth.extend(("--http-01-address","0.0.0.0"))
+    identity=["--ip-address",ips[0],"--preferred-profile","shortlived"] if ips else [
+        part for identity in names for part in ("-d",identity)]
+    args=[*acme_cli(executable),"certonly","--non-interactive","--agree-tos","--email",email,"--cert-name",name,*auth,*identity]
+    cert_label="、".join(names)
+    timeout_sec=420
+    print_step_progress(f"证书签发（{cert_label}）",1,5,"已就绪 Certbot 与挑战参数")
+    try:
+        with (contextlib.nullcontext() if dns else acme_firewall()):
+            started_cert=time.monotonic()
+            proc=subprocess.Popen([str(i) for i in args],stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+            try:
+                print_step_progress(f"证书签发（{cert_label}）",2,5,"Certbot 已启动，等待返回")
+                last_report=0.0
+                interval=5 if ansi_enabled() else 15
+                while (rc:=proc.poll()) is None:
+                    elapsed=time.monotonic()-started_cert
+                    if elapsed>=timeout_sec:
+                        print(c_text(f"[超时] 证书签发（{cert_label}）等待预算已达 100%（{fmt_duration(elapsed)}），ACME 仍未完成。","red"),flush=True)
+                        raise Stop("可信证书签发超时。")
+                    if elapsed-last_report>=interval:
+                        budget_pct=min(99,int(elapsed*100/timeout_sec))
+                        remaining=timeout_sec-elapsed
+                        if PROGRESS is not None:
+                            PROGRESS.render(wait={"step_pct":40,"budget_pct":budget_pct,"domain":cert_label,
+                                                  "task":"Certbot 尚未退出，签发状态待确认","elapsed":elapsed,"remaining":remaining})
+                        else:
+                            print(f"[等待中] 证书 {cert_label} · 已完成 2/5 步 · 等待预算 {budget_pct}% · "
+                                  f"已等待 {fmt_duration(elapsed)} / 剩余 {fmt_duration(remaining)}",flush=True)
+                        last_report=elapsed
+                    time.sleep(min(1,timeout_sec-elapsed))
+            finally:
+                if proc.poll() is None:
+                    stop_acme_process(proc)
+            if rc!=0:
+                raise Stop(f"可信证书签发失败（返回码 {rc}）。")
+        print_step_progress(f"证书签发（{cert_label}）",3,5,"Certbot 已成功退出")
+        data=verify_names(live/"fullchain.pem",live/"privkey.pem",names)
+        print_step_progress(f"证书签发（{cert_label}）",4,5,"已校验证书链、SAN 与私钥配对")
+    except (Stop,OSError,KeyboardInterrupt):
+        if dns and not live.exists():
+            credential.unlink(missing_ok=True)
+        raise
+    atomic(record,json.dumps({"names":list(names),"purpose":purpose,"executable":executable,"dns":dns,
+                              "webroot":str(webroot) if webroot else "","ipv6":ipv6}))
+    print_step_progress(f"证书签发（{cert_label}）",5,5,"证书已签发并登记",done=True)
+    return data,"acme:"+name
+
+
+def stop_acme_process(proc):
+    try:
+        os.killpg(proc.pid,signal.SIGTERM)
+        proc.wait(timeout=5)
+    except ProcessLookupError:
+        proc.wait()
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid,signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+
+def snapshot_acme_registry():
+    reg_dir=ACME/"registry"
+    if not reg_dir.is_dir():
+        return {}
+    return {p:p.read_bytes() for p in sorted(reg_dir.glob("*.json")) if p.is_file() and not p.is_symlink()}
+
+
+def restore_acme_registry(snap):
+    reg_dir=ACME/"registry"
+    if not reg_dir.is_dir():
+        return
+    for p,blob in snap.items():
+        atomic(p,blob)
+
+
+def bind_certificate(source,cert,key,service,domain,local_port,probe="tls"):
+    if not source.startswith("acme:"):
+        return
+    reg_dir=ACME/"registry"
+    record=reg_dir/(source[5:]+".json")
+    managed=json.loads(record.read_text())
+    purpose=managed.get("purpose","")
+    targets={"cert":str(cert),"key":str(key),"service":service,"domain":domain,"port":local_port,"probe":probe}
+    # Detach superseded renewal records targeting the exact same purpose + service + cert file,
+    # while preserving records that still serve other entries (e.g., native IP nodes/subscriptions).
+    for other in sorted(reg_dir.glob("*.json")):
+        if other==record or other.is_symlink() or not other.is_file():
+            continue
+        try:
+            info=json.loads(other.read_text())
+        except (OSError,ValueError):
+            # One unrelated registration must not prevent binding the verified certificate.
+            continue
+        if not isinstance(info,dict):
+            continue
+        if (info.get("purpose")==purpose and info.get("service")==service and
+                info.get("cert")==str(cert)):
+            for field in ("cert","key","service","domain","port","probe"):
+                info.pop(field,None)
+            info["superseded_by"]=source
+            atomic(other,json.dumps(info))
+    if all(managed.get(k)==v for k,v in targets.items()) and active("viazen-acme.timer"):
+        return
+    managed.pop("superseded_by",None)
+    managed.update(targets)
+    atomic(record,json.dumps(managed))
+    atomic(UNITS/"viazen-acme.service",f"""[Unit]
+Description=ViaZen managed ACME renewal
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/bin/bash {SCRIPT} acme-renew
+""",0o644)
+    atomic(UNITS/"viazen-acme.timer","""[Unit]
+Description=Check ViaZen certificates four times daily
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:12:00
+Persistent=true
+RandomizedDelaySec=15m
+[Install]
+WantedBy=timers.target
+""",0o644)
+    operation(["systemctl","daemon-reload"])
+    operation(["systemctl","enable","--now","viazen-acme.timer"],name="启用项目证书续期计时器")
+
+
+def acme_renew():
+    with shell_lock("ACME 证书续期"):
+        failures=[]
+        for path in sorted((ACME/"registry").glob("*.json")):
+            try:
+                if path.is_symlink():
+                    raise Stop("证书登记文件必须是受管的普通文件。")
+                item=json.loads(path.read_text())
+                if not isinstance(item,dict):
+                    raise Stop("证书登记格式错误。")
+                if not item.get("cert") or not active(item["service"]):
+                    continue
+                if item["purpose"]=="native" and current().get("certificate_source")!="acme:"+path.stem:
+                    continue
+                if item["purpose"]=="native-admin" and current().get("native_admin",{}).get("certificate_source")!="acme:"+path.stem:
+                    continue
+                if (item["purpose"]=="panel" and Path(item["cert"]).parent==CERTS/"native-admin" and
+                        current().get("native_admin",{}).get("certificate_source")!="acme:"+path.stem):
+                    continue
+                if item["purpose"]=="store-admin":
+                    sa=current().get("store_admin") or {}
+                    if (sa.get("certificate_source")!="acme:"+path.stem or
+                            sa.get("domain")!=item.get("domain") or
+                            item.get("domain") not in (item.get("names") or [])):
+                        continue
+                if item["purpose"]=="aggregate":
+                    pub=(json.loads(SUBSTATE.read_text()).get("publication") if SUBSTATE.is_file() else {}) or {}
+                    if (pub.get("certificate_source")!="acme:"+path.stem or
+                            pub.get("domain")!=item.get("domain") or
+                            item.get("domain") not in (item.get("names") or [])):
+                        continue
+                if item["purpose"]=="domain":
+                    dom_entry=ingress(current(),"domain") or {}
+                    if dom_entry.get("host") and item.get("domain")!=dom_entry.get("host"):
+                        continue
+                cert,key=Path(item["cert"]),Path(item["key"])
+                live=ACME/"config/live"/path.stem
+                old=[cert.read_bytes(),key.read_bytes()]
+                permissions=[p.stat() for p in (cert,key)]
+            except (OSError,Stop,ValueError,KeyError,TypeError,AttributeError):
+                print("证书续期登记或原证书无法读取，继续检查其他入口",path.name,file=sys.stderr)
+                failures.append(path.name)
+                continue
+            changed=False
+            try:
+                if item.get("webroot"):
+                    check_webroot(item["webroot"],item["names"],ipv6=item.get("ipv6",False))
+                elif not item["dns"] and 80 in used_ports():
+                    if operation(["openssl","x509","-in",cert,"-checkend","172800","-noout"],check=False).returncode != 0:
+                        raise Stop("TCP 80 被占用，续期受阻。")
+                    continue
+                with (contextlib.nullcontext() if item["dns"] else acme_firewall()):
+                    operation([*acme_cli(item["executable"]),"renew","--cert-name",path.stem,"--quiet"],timeout=470,name="续期")
+                data=verify_names(live/"fullchain.pem",live/"privkey.pem",item["names"])
+                if list(data)==old:
+                    continue
+                changed=True
+                for output_path,blob,mode in zip((cert,key),data,permissions):
+                    atomic(output_path,blob,mode.st_mode&0o777)
+                    os.chown(output_path,mode.st_uid,mode.st_gid)
+                operation(["systemctl","restart",item["service"]],name="应用验证通过的新证书")
+                if item["purpose"]=="native" and (admin:=current().get("remote_panel",{})).get("shared_native") and active("viazen-remote-panel.service"):
+                    operation(["systemctl","reload","viazen-remote-panel.service"],name="重载共享 IP 后台证书")
+                    for attempt in range(12):
+                        try:
+                            readiness({"host":admin["domain"]},admin["port"],leaf=cert)
+                            break
+                        except (OSError,Stop):
+                            if attempt==11:
+                                raise
+                            time.sleep(.25)
+                if item["purpose"]=="native" and active("viazen-substore-bridge.service"):
+                    operation(["systemctl","restart","viazen-substore-bridge.service"],name="同步同机桥接证书")
+                if item["purpose"]=="domain" and current().get("subscription_alias") and active("viazen-subscription-alias.service"):
+                    operation(["systemctl","restart","viazen-subscription-alias.service"],name="同步第二域名订阅证书")
+                    update=current()
+                    check_direct_subscription(alias_subscription(update,update["subscription_alias"],update["client_name"]),
+                                              selected_addresses(update))
+                for attempt in range(20):
+                    try:
+                        if item["probe"]=="subscription":
+                            state=current()
+                            subscription(state,state["client_name"])
+                        else:
+                            readiness({"host":item["domain"]},item["port"],leaf=cert if item["purpose"]=="store-admin" else None)
+                        break
+                    except (OSError,Stop):
+                        if attempt==19: raise Stop("服务验证失败。")
+                        time.sleep(.4)
+            except (OSError,Stop):
+                if changed:
+                    for output_path,blob,mode in zip((cert,key),old,permissions):
+                        atomic(output_path,blob,mode.st_mode&0o777)
+                        os.chown(output_path,mode.st_uid,mode.st_gid)
+                    operation(["systemctl","restart",item["service"]],check=False)
+                    if item["purpose"]=="native" and current().get("remote_panel",{}).get("shared_native") and active("viazen-remote-panel.service"):
+                        operation(["systemctl","reload","viazen-remote-panel.service"],check=False)
+                    if item["purpose"]=="native" and active("viazen-substore-bridge.service"):
+                        operation(["systemctl","restart","viazen-substore-bridge.service"],check=False)
+                    if item["purpose"]=="domain" and active("viazen-subscription-alias.service"):
+                        operation(["systemctl","restart","viazen-subscription-alias.service"],check=False)
+                print("证书续期检查失败，活动证书保留",item["purpose"],file=sys.stderr)
+                failures.append(item["purpose"])
+        if failures:
+            raise Stop("有证书续期未通过。计时器下次将安全重试。")
+
+
+def certificate(state,dns_token=""):
+    names=sorted({state["domain"],sub_host(state)})
+    task=state.get("wizard",{})
+    data,source=certificate_material(names,"native",edge=state.get("subscription_front")=="cdn",
+                    email_hint=task.get("email",""),dns_token=dns_token,automatic=task.get("smart",False),ipv6=ipv6_enabled(state))
+    installed=copy_tls(state,*data)
+    state["certificate_source"]=source
+    return installed
+
+
+def renew_hook():
+    require_root()
+    if not STATE.exists(): return
+    state=current()
+    source=state.get("certificate_source","")
+    if not source.startswith("viazen-") or state.get("phase")!="就绪": return
+    expected=Path("/etc/letsencrypt/live")/source
+    if os.environ.get("RENEWED_LINEAGE")!=str(expected): return
+    with shell_lock():
+        cert=CERTS/"fullchain.pem"
+        key=CERTS/"privkey.pem"
+        previous=(cert.read_bytes(),key.read_bytes())
+        data=base_tls(state,expected/"fullchain.pem",expected/"privkey.pem")
+        try:
+            copy_tls(state,*data)
+            operation(["systemctl","restart","s-ui.service"],name="续期后安全重载")
+            for _ in range(24):
+                try:
+                    subscription(state,state["client_name"])
+                    break
+                except (Stop,OSError):
+                    time.sleep(.4)
+            else:
+                raise Stop("S-UI 的 HTTPS 订阅未恢复。")
+        except (Stop,OSError):
+            copy_tls(state,*previous)
+            operation(["systemctl","restart","s-ui.service"],check=False)
+            raise Stop("续期验证失败，已恢复上一套证书。") from None
+
+
+def official_backup():
+    require_root()
+    snapshot=current()
+    verify_sui_version()
+    folder=BASE/"backups"
+    folder.mkdir(mode=0o700,exist_ok=True)
+    account=pwd.getpwnam(ACCOUNT)
+    with tempfile.TemporaryDirectory(prefix="viazen-backup-") as temp:
+        os.chown(temp,account.pw_uid,account.pw_gid)
+        scratch=Path(temp)/"backup.db"
+        as_sui("backup","-output",scratch,name="官方数据库备份")
+        if scratch.is_symlink() or not scratch.is_file():
+            raise Stop("官方备份未生成可用文件。")
+        data=scratch.read_bytes()
+    if not data.startswith(b"SQLite format 3\0"):
+        raise Stop("官方备份未返回有效数据库。")
+    metadata={"sui":SUI_VERSION,"sha256":hashlib.sha256(data).hexdigest(),"state":snapshot}
+    for record in sorted(folder.glob("sui-*.json"),reverse=True):
+        candidate=record.with_suffix(".db")
+        try:
+            if any(p.is_symlink() or p.stat().st_uid!=0 or p.stat().st_mode&0o077 for p in (candidate,record)):
+                continue
+            if json.loads(record.read_text())==metadata and candidate.stat().st_size==len(data) and candidate.read_bytes()==data:
+                print("复用已校验的官方备份",candidate)
+                return candidate
+        except (OSError,ValueError):
+            continue
+    name=folder/("sui-"+time.strftime("%Y%m%d-%H%M%S")+"-"+secrets.token_hex(2)+".db")
+    atomic(name,data)
+    atomic(name.with_suffix(".json"),json.dumps(metadata,ensure_ascii=False))
+    print("已备份到",name,"其中包含敏感配置，请妥善保管。")
+    return name
+
+
+def seal_project_archive(archive,destination,recipient):
+    operation(["openssl","cms","-encrypt","-binary","-aes-256-gcm","-outform","DER",
+               "-recip",recipient,"-keyopt","rsa_padding_mode:oaep","-keyopt","rsa_oaep_md:sha256",
+               "-in",archive,"-out",destination],name="加密项目恢复包",timeout=180)
+    destination.chmod(0o600)
+
+
+def backup_project(recipient=None):
+    import io
+    if not confirm("创建加密项目恢复包，私钥由你在 VPS 之外保管"):
+        return
+    if recipient is None:
+        recipient=Path(ask("仅上传 RSA 公钥证书 PEM；输入 VPS 上证书的绝对路径"))
+    if not recipient.is_absolute() or not recipient.is_file():
+        raise Stop("请提供已核对的公钥证书绝对路径。恢复私钥保存在 VPS 之外。")
+    operation(["openssl","x509","-in",recipient,"-noout"],name="核对恢复公钥证书")
+    db=official_backup()
+    folder=db.parent
+    dest=db.with_name(f"{db.stem}-{secrets.token_hex(4)}.tar.gz.cms")
+    export_data=None
+    if SUBSTATE.exists():
+        sub=json.loads(SUBSTATE.read_text())
+        if sub.get("owned"):
+            api=SubStore(sub)
+            export={key:api.call("/api/"+key) for key in ("subs","collections","tokens")}
+            validate_substore_export(export)
+            export_data=json.dumps(export,ensure_ascii=False).encode()
+            if len(export_data)>8*1024**2:
+                raise Stop("Sub-Store 导出超过可恢复大小，未生成加密项目包。")
+    with tempfile.TemporaryDirectory(dir=folder) as temp:
+        archive=Path(temp)/"recovery.tar.gz"
+        with tarfile.open(archive,"w:gz") as bundle:
+            for path in (db,db.with_suffix(".json"),SCRIPT):
+                if path.is_file():
+                    bundle.add(path,arcname=str(path).lstrip("/"),recursive=False)
+            for root in (BASE,CERTS):
+                for directory,dirs,files in os.walk(root,followlinks=False):
+                    dirs[:]=[d for d in dirs if Path(directory,d)!=folder and not Path(directory,d).is_symlink()]
+                    for file in files:
+                        item=Path(directory,file)
+                        if item.is_symlink() and not item.resolve().is_relative_to(root):
+                            raise Stop("恢复包遇到指向项目外部的链接，请单独备份。")
+                        if item.is_file() and not file.endswith(".lock"):
+                            bundle.add(item,arcname=str(item).lstrip("/"),recursive=False)
+            units=("viazen-acme.service","viazen-acme.timer","viazen-aggregate.service","viazen-federation.service","viazen-guard.service","viazen-remote-panel.service","viazen-subscription-alias.service","viazen-substore-admin.service","viazen-substore-bridge.service","viazen-substore-guard.service","viazen-substore.service","viazen-substore.service.d/61-local-bridge.conf")
+            for unit in [SUI_UNIT,SUI_OVERRIDE,*(UNITS/name for name in units),Path("/etc/fail2ban/jail.d/99-viazen-ssh.local"),Path("/etc/viazen-store-auth/users"),Path("/etc/viazen-store-auth/.managed")]:
+                if unit.is_file() and not unit.is_symlink():
+                    bundle.add(unit,arcname=str(unit).lstrip("/"),recursive=False)
+            if export_data is not None:
+                entry=tarfile.TarInfo("official-substore/sources-and-collections.json")
+                entry.size=len(export_data)
+                entry.mode=0o600
+                bundle.addfile(entry,io.BytesIO(export_data))
+        archive.chmod(0o600)
+        sealed=Path(temp)/"recovery.tar.gz.cms"
+        seal_project_archive(archive,sealed,recipient)
+        with sealed.open("rb") as stream:
+            digest=hashlib.file_digest(stream,"sha256").hexdigest()
+        sealed.replace(dest)
+        atomic(dest.with_name(dest.name+".sha256"),digest+"  "+dest.name+"\n")
+    print("加密恢复包",dest,"。在 VPS 之外保存并核对 SHA-256。恢复前在可信设备解密，再用菜单 11 → 7。")
+    return dest
+
+
+def restore(state):
+    if not (((state.get("public") or state.get("ip_light") and state.get("plan")) and not state.get("staged")) or state.get("phase")=="恢复待验证"):
+        raise Stop("只恢复已就绪且无待恢复批次的本机安装。")
+    directory=BASE/"backups"
+    choices=sorted(directory.glob("sui-*.db"),reverse=True)
+    choices=[p for p in choices if p.with_suffix(".json").is_file()][:12]
+    if not choices:
+        raise Stop("未找到有完整校验信息的 ViaZen 备份。")
+    for i,path in enumerate(choices,1): print(i,path.name)
+    selected=ask("选择恢复编号")
+    if not selected.isascii() or not selected.isdigit() or not 1<=int(selected)<=len(choices):
+        raise Stop("备份编号无效。")
+    path=choices[int(selected)-1]
+    meta=json.loads(path.with_suffix(".json").read_text())
+    candidate=meta["state"]
+    ready=candidate.get("public") or candidate.get("ip_light") and candidate.get("plan")
+    if meta["sui"]!=SUI_VERSION or not ready or candidate.get("admin_locked") or candidate.get("staged") or sub_host(candidate)!=sub_host(state) or any(candidate.get(k)!=state.get(k) for k in ("version","address","address6","domain","panel_port","sub_port","sub_path","panel_path","certificate_source","client_name","ip_light")):
+        raise Stop("只支持版本、地址、域名、证书来源及端口一致的已就绪备份。")
+    if candidate.get("native_admin")!=state.get("native_admin"):
+        raise Stop("备份的原生后台模式与当前不同。先从菜单 04 切回对应模式。")
+    if path.stat().st_size>64*1024**2:
+        raise Stop("数据库超过 ViaZen 的恢复大小上限，请用官方面板处理。")
+    data=path.read_bytes()
+    if hashlib.sha256(data).hexdigest()!=meta["sha256"] or not data.startswith(b"SQLite format 3\0"):
+        raise Stop("数据库完整性校验失败。")
+    if not confirm("恢复会替换当前面板数据库，并回到备份时的手工更改和节点。先备份当前配置再继续"):
+        return
+    panel=Panel(state)
+    safety=official_backup()
+    operation(["systemctl","is-active","viazen-guard.service"],name="恢复前防火墙检查")
+    isolation={**state,"public":False,"staged":sorted(set(state["plan"].values())|set(candidate["plan"].values())),"phase":"恢复待验证"}
+    refresh_guard(isolation)
+    save(isolation)
+    try:
+        panel.call("importdb",upload=data)
+        operation(["systemctl","restart","s-ui.service"],name="恢复后重启官方面板")
+        for _ in range(25):
+            try:
+                rows=panel.rows("inbounds")
+                break
+            except Stop:
+                time.sleep(.4)
+        else:
+            raise Stop("恢复后 API 授权未能继续。请核对备份中的 Token。")
+        active_rows={x["tag"]:x.get("listen_port") for x in rows}
+        if any(active_rows.get(tag)!=p for tag,p in candidate["plan"].items()):
+            raise Stop("恢复后的入站与备份记录不符。")
+        if candidate.get("public"):
+            subscription(candidate,candidate["client_name"])
+            if ipv6_enabled(candidate):
+                subscription(candidate,candidate["client_name"],connect_address=candidate.get("address6") or candidate["address"])
+        else:
+            for item in candidate.get("access",{}).values():
+                transports=("tcp","udp") if item["transport"]=="both" else (item["transport"],)
+                if any((t,item["port"]) not in listeners() for t in transports):
+                    raise Stop("轻量节点恢复后缺少相应监听。")
+        refresh_guard(candidate)
+        save(candidate)
+    except (Stop,OSError):
+        print("恢复未完成验证，相关端口仍受保护。恢复前的备份位于",safety)
+        raise
+    print("官方恢复通过入站和当前模式的本机复查。公网需另测。")
+
+
+def recovery_member(bundle,name,limit,*,optional=False):
+    entries=[item for item in bundle.getmembers() if item.name==name]
+    if not entries and optional:
+        return None
+    if len(entries)!=1 or not entries[0].isfile() or not 0<entries[0].size<=limit:
+        raise Stop("恢复包缺少唯一且有效的必要文件。")
+    with bundle.extractfile(entries[0]) as stream:
+        return stream.read()
+
+
+def recovery_network(source,addresses):
+    old=selected_addresses(source)
+    new=selected_addresses(addresses)
+    if tuple(ipaddress.ip_address(item).version for item in old)!=tuple(ipaddress.ip_address(item).version for item in new):
+        raise Stop("自动跨机恢复需要目标使用相同的地址族组合。")
+    if source.get("ingress") or source.get("subscription_nets") or source.get("subscription_alias"):
+        raise Stop("此包含独立节点入口或 CDN 订阅，请先安排对应服务与 TLS 的专项迁移。")
+    if not source.get("public") or source.get("staged") or source.get("admin_locked") or not source.get("plan"):
+        raise Stop("恢复包必须来自订阅已就绪、无未完成批次的固定版本。")
+    access=source.get("access",{})
+    if access.keys()!=source["plan"].keys() or any(node["role"]!="direct" or node["port"]!=source["plan"][tag]
+                                                     for tag,node in access.items()):
+        raise Stop("包内的节点与受管端口不一致，保留目标状态。")
+    migrated={**source,**addresses}
+    for item in ("strict_firewall","port_rules","native_admin","remote_panel","store_admin","strict_trial","wizard"):
+        migrated.pop(item,None)
+    if ip_identity(source["domain"]):
+        if source["domain"]!=old[0] or sub_host(source)!=old[0]:
+            raise Stop("无域名包的原生地址与记录不一致。")
+        migrated.update(domain=new[0],subscription_domain=new[0])
+    else:
+        if zone:=source.get("zone"):
+            migrated["server_identity"]=server_identity(zone)
+        for name in {source["domain"],sub_host(source)}:
+            verify_direct_dns(host(name),new)
+    verify_ipv6_plan(migrated)
+    return migrated
+
+
+def adapt_restored_database(path,source,target):
+    database_integrity(path)
+    try:
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            rows=db.execute("SELECT tag,enable,addrs,options FROM inbounds").fetchall()
+            active_tags={tag for tag,enabled,_,_ in rows if enabled}
+            if active_tags!=set(source["plan"]):
+                raise Stop("数据库存在计划外入站或缺少受管节点，应从官方面板核对。")
+            old=source["domain"]
+            new=target["domain"]
+            for tag,enabled,raw,options in rows:
+                if not enabled:
+                    continue
+                listener=json.loads(options)
+                published=json.loads(raw)
+                if (listener.get("listen")!=direct_listen(source) or listener.get("listen_port")!=source["plan"][tag]
+                        or published!=[{"server":old,"server_port":source["plan"][tag]}]):
+                    raise Stop("入站监听或发布端点与源机受管配置不一致。")
+                if new!=old:
+                    published[0]["server"]=new
+                    db.execute("UPDATE inbounds SET addrs=? WHERE tag=?",(json.dumps(published),tag))
+            if new!=old:
+                for key,raw in db.execute("SELECT id,client FROM tls").fetchall():
+                    settings=json.loads(raw) if raw else {}
+                    if settings.get("server_name")==old:
+                        settings["server_name"]=new
+                        db.execute("UPDATE tls SET client=? WHERE id=?",(json.dumps(settings),key))
+            config={"webListen":"127.0.0.1","webDomain":"","webCertFile":"","webKeyFile":"",
+                    "webPort":str(target["panel_port"]),"webPath":"/"+target["panel_path"]+"/",
+                    "subDomain":sub_host(target),"subListen":direct_listen(target),"subPort":str(target["sub_port"]),
+                    "subPath":"/"+target["sub_path"]+"/","subCertFile":str(CERTS/"fullchain.pem"),
+                    "subKeyFile":str(CERTS/"privkey.pem")}
+            for key,value in config.items():
+                if not db.execute("UPDATE settings SET value=? WHERE key=?",(value,key)).rowcount:
+                    db.execute("INSERT INTO settings(key,value) VALUES (?,?)",(key,value))
+    except (sqlite3.Error,TypeError,KeyError,ValueError) as error:
+        raise Stop("固定版数据库配置与恢复记录不一致。") from error
+    database_integrity(path)
+
+
+def replace_recovery_database(path):
+    account=pwd.getpwnam(ACCOUNT)
+    for suffix in ("-wal","-shm","-journal"):
+        (DB/("s-ui.db"+suffix)).unlink(missing_ok=True)
+    live=DB/"s-ui.db"
+    atomic(live,path.read_bytes())
+    os.chown(live,account.pw_uid,account.pw_gid)
+
+
+def rollback_project_restore():
+    folder=BASE/"portable-recovery"
+    target=json.loads((folder/"target.json").read_text())
+    initial=folder/"initial-admin"
+    database_integrity(folder/"old.db")
+    operation(["systemctl","stop","s-ui.service"])
+    if (folder/"substore.json").exists():
+        for name in (FED_SERVICE,"viazen-aggregate.service","viazen-substore-bridge.service","viazen-substore.service"):
+            operation(["systemctl","disable","--now",name],check=False)
+        for path in (UNITS/FED_SERVICE,UNITS/"viazen-aggregate.service",UNITS/"viazen-substore-bridge.service",
+                     UNITS/"viazen-substore.service.d/61-local-bridge.conf",FEDSTATE):
+            path.unlink(missing_ok=True)
+        for item in SUBDATA.iterdir():
+            if item.is_file() and not item.is_symlink():
+                item.unlink()
+        account=pwd.getpwnam(SUBACCOUNT)
+        for item in (folder/"store-data").iterdir():
+            dest=SUBDATA/item.name
+            atomic(dest,item.read_bytes())
+            os.chown(dest,account.pw_uid,account.pw_gid)
+        atomic(BASE/"substore.nft",(folder/"store.nft").read_bytes())
+        atomic(SUBSTATE,(folder/"substore.json").read_bytes())
+        for dirname in ("aggregate","substore-bridge"):
+            if (BASE/dirname).is_dir():
+                shutil.rmtree(BASE/dirname)
+        operation(["systemctl","daemon-reload"])
+        operation(["systemctl","reload","viazen-substore-guard.service"])
+        operation(["systemctl","enable","--now","viazen-substore.service"])
+    replace_recovery_database(folder/"old.db")
+    if initial.exists():
+        atomic(BASE/"initial-admin",initial.read_bytes())
+    else:
+        (BASE/"initial-admin").unlink(missing_ok=True)
+    for name in ("fullchain.pem","privkey.pem"):
+        (CERTS/name).unlink(missing_ok=True)
+    if CERTS.is_dir():
+        CERTS.rmdir()
+    save(target)
+    operation(["systemctl","start","s-ui.service"])
+    refresh_guard(target)
+    sui_probe(target,(SUI_VERSION,CORE_VERSION))
+    shutil.rmtree(folder)
+    print("已回退到目标机原初始化状态。")
+
+
+def snapshot_restore_target(target):
+    folder=BASE/"portable-recovery"
+    with tempfile.TemporaryDirectory(dir=BASE,prefix=".portable-") as temp:
+        saved=Path(temp)/"checkpoint"
+        saved.mkdir(mode=0o700)
+        storage_backup(saved)
+        atomic(saved/"target.json",json.dumps(target))
+        if (BASE/"initial-admin").exists():
+            atomic(saved/"initial-admin",(BASE/"initial-admin").read_bytes())
+        if SUBSTATE.exists():
+            atomic(saved/"substore.json",SUBSTATE.read_bytes())
+            atomic(saved/"store.nft",(BASE/"substore.nft").read_bytes())
+            account=pwd.getpwnam(SUBACCOUNT)
+            for item in SUBDATA.iterdir():
+                if item.is_symlink() or not item.is_file() or item.stat().st_uid!=account.pw_uid or item.stat().st_size>4*1024**2:
+                    raise Stop("目标的空聚合数据目录出现未识别的内容。")
+                atomic(saved/"store-data"/item.name,item.read_bytes())
+            (saved/"store-data").mkdir(exist_ok=True)
+        saved.rename(folder)
+    return folder
+
+
+def restore_substore_tokens(api,exported,restored_subs,restored_cols):
+    raw_tokens=exported.get("tokens",[])
+    now_ms=int(time.time()*1000)
+    expected=[]
+    excluded={"createdAt","mode","exp","expiresIn","expiresValue","expiresUnit","count","usedCount"}
+    def integer(value):
+        if isinstance(value,str) and re.fullmatch(r"[0-9]{1,16}",value):
+            value=int(value)
+        return value if type(value) is int and 0<=value<2**53 else -1
+
+    for row in reversed(raw_tokens):
+        kind,name,tok=row["type"],row["name"],row["token"]
+        if name not in (restored_subs if kind=="sub" else restored_cols if kind=="col" else ()):
+            continue
+        mode=row.get("mode")
+        options={}
+        if mode=="count":
+            total=integer(row.get("count"))
+            used=integer(row["usedCount"] if row.get("usedCount") is not None else 0)
+            # The native API cannot recreate a token with both independent limits.
+            if not 0<=used<total or row.get("exp") is not None:
+                continue
+            options.update(mode="count",count=total,usedCount=used)
+        elif row.get("exp") is not None:
+            exp=integer(row["exp"])
+            if mode not in (None,"datetime","duration") or exp<=now_ms or exp<1000000000000:
+                continue
+            # A finite duration must keep its original deadline, not restart at restore time.
+            options.update(mode="datetime",exp=exp)
+        elif mode in (None,"duration") and row.get("expiresUnit")=="lifetime" and row.get("expiresIn") is None:
+            options.update(mode="duration",expiresUnit="lifetime")
+        elif mode is not None or any(row.get(k) is not None for k in excluded-{"createdAt"}):
+            continue
+        payload={k:v for k,v in row.items() if k not in excluded}
+        res=api.call("/api/token","POST",{"payload":payload,"options":options})
+        if not isinstance(res,dict) or res.get("token")!=tok:
+            raise Stop("恢复的 Sub-Store 官方分享 Token 与原记录不一致。")
+        expected.append(((kind,name,tok),{**payload,**options}))
+    if expected:
+        live={(t.get("type"),t.get("name"),t.get("token")):t for t in api.call("/api/tokens")}
+        for identity,fields in expected:
+            actual=live.get(identity,{})
+            if (any(actual.get(k)!=v for k,v in fields.items()) or
+                    any(actual.get(k)!=fields.get(k) for k in excluded-{"createdAt"})):
+                raise Stop("恢复后的 Sub-Store 官方分享 Token 未通过官方回读校验。")
+    return len(expected),len(raw_tokens)-len(expected)
+
+
+def restore_aggregate(store,exported,publication,state,certificate):
+    api=SubStore(store)
+    api.wait_until_ready()
+    source=publication.get("bridge",{}).get("source")
+    for row in exported["subs"]:
+        if row["name"]==source:
+            substore_local_bridge(store,api,planned_port=publication["bridge"]["port"],source_record=row)
+        else:
+            api.call("/api/subs","POST",row)
+        actual=api.call("/api/sub/"+urllib.parse.quote(row["name"],safe=""))
+        if actual.get("process")!=row.get("process") or row["name"]!=source and actual.get("url")!=row.get("url"):
+            raise Stop("恢复的聚合来源未通过回读。")
+    for row in reversed(exported["collections"]):
+        api.call("/api/collections","POST",row)
+        actual=api.call("/api/collection/"+urllib.parse.quote(row["name"],safe=""))
+        if any(actual.get(key)!=row.get(key) for key in ("subscriptions","process","ignoreFailedRemoteSub")):
+            raise Stop("恢复的集合、处理规则或故障策略未通过回读。")
+    restored_names={row["name"] for row in exported["subs"]}
+    restored_cols={row["name"] for row in exported["collections"]}
+    token_result=restore_substore_tokens(api,exported,restored_names,restored_cols)
+    managed_sources=[name for name in (publication.get("managed_vps_sources") or []) if name in restored_names]
+    if managed_sources:
+        cur_store=json.loads(SUBSTATE.read_text()) if SUBSTATE.is_file() else dict(store)
+        cur_store["managed_vps_sources"]=sorted(set(cur_store.get("managed_vps_sources") or [])|set(managed_sources))
+        atomic(SUBSTATE,json.dumps(cur_store))
+        store["managed_vps_sources"]=cur_store["managed_vps_sources"]
+    if published:=publication.get("publication"):
+        records=published["collections"]
+        enabled=[name for name,item in records.items() if item["enabled"]]
+        if enabled:
+            plan={"collection":enabled[0],"host":published["domain"],"port":published["port"],
+                  "address":state["address"],"email":""}
+            if state.get("address6"):
+                plan["address6"]=state["address6"]
+            substore_publish(store,api,plan=plan,recovery=(published,certificate))
+            live=json.loads(SUBSTATE.read_text())["publication"]
+            for name in enabled:
+                if live["collections"][name]["secret"]!=records[name]["secret"]:
+                    raise Stop("恢复后的聚合发布凭据不一致。")
+                check_direct_subscription(aggregate_url(live,name),selected_addresses(state))
+    return token_result
+
+
+def restore_project():
+    require_root()
+    folder=BASE/"portable-recovery"
+    if folder.is_dir():
+        if confirm("发现未结束的跨机恢复，回退到该目标机的初始化检查点？"):
+            rollback_project_restore()
+        return
+    archive=Path(ask("私有恢复包的绝对路径"))
+    expected=ask("从可信位置取得的恢复包 SHA-256").lower()
+    if not archive.is_absolute() or not re.fullmatch(r"[a-f0-9]{64}",expected):
+        raise Stop("恢复包路径或 SHA-256 格式不正确。")
+    descriptor=os.open(archive,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(descriptor,"rb") as stream, tempfile.TemporaryDirectory(prefix="viazen-portable-") as temporary:
+        mode=os.fstat(stream.fileno())
+        if (mode.st_mode&0o170000)!=0o100000 or mode.st_uid!=0 or mode.st_mode&0o077 or not 0<mode.st_size<=256*1024**2:
+            raise Stop("恢复包必须是受 root 私有权限保护的普通文件。")
+        if hashlib.file_digest(stream,"sha256").hexdigest()!=expected:
+            raise Stop("恢复包 SHA-256 不一致。")
+        stream.seek(0)
+        try:
+            with tarfile.open(fileobj=stream,mode="r:gz") as bundle:
+                restore_project_bundle(bundle,Path(temporary))
+        except (tarfile.TarError,KeyError,TypeError) as error:
+            raise Stop("恢复包格式或配置结构无法识别。") from error
+
+
+def restore_target(source):
+    print("源机地址","、".join(selected_addresses(source)),"。域名须已指向选定目标。")
+    addresses=plan_addresses(source.get("zone",""))
+    target=recovery_network(source,addresses)
+    target.update(phase="已部署",staged=[])
+    return target
+
+
+def restore_certificate(bundle,work,location,names,purpose):
+    cert=work/(purpose+".pem")
+    key=work/(purpose+".key")
+    for field,dest in (("fullchain.pem",cert),("privkey.pem",key)):
+        atomic(dest,recovery_member(bundle,str(location/field).lstrip("/"),128*1024))
+    try:
+        data=verify_names(cert,key,names)
+    except Stop:
+        print("包内证书对以下目标身份不可用：","、".join(names))
+        data=verify_names(Path(ask("为目标准备的可信证书完整链")),Path(ask("匹配的私钥文件")),names)
+    return data,"import"
+
+
+def validate_substore_export(exported):
+    if not isinstance(exported,dict):
+        raise Stop("Sub-Store 导出格式无效。")
+    for field in ("subs","collections"):
+        rows=exported.get(field)
+        if not isinstance(rows,list) or len(rows)>200:
+            raise Stop("聚合来源或集合的记录格式或数量超出恢复范围。")
+        names=[row.get("name") if isinstance(row,dict) else None for row in rows]
+        if any(not isinstance(name,str) or name in ("", ".", "..") or re.search(r"[/\\\x00-\x1f\x7f]",name) for name in names):
+            raise Stop("聚合来源或集合的标识不适用自动恢复。")
+        if len(set(names))!=len(names):
+            raise Stop("聚合来源或集合存在重复标识。")
+    if "tokens" in exported:
+        tokens=exported["tokens"]
+        if not isinstance(tokens,list) or len(tokens)>500:
+            raise Stop("聚合官方分享 Token 记录格式或数量超出恢复范围。")
+        seen=set()
+        for row in tokens:
+            if not isinstance(row,dict):
+                raise Stop("聚合官方分享 Token 记录结构无效。")
+            kind,name,tok=row.get("type"),row.get("name"),row.get("token")
+            if (kind not in ("sub","col","file") or not isinstance(name,str) or not name or
+                    not isinstance(tok,str) or not 1<=len(tok)<=128 or
+                    re.search(r"[\s\x00-\x1f\x7f]",tok) or (kind,name,tok) in seen):
+                raise Stop("聚合官方分享 Token 记录不合规或存在重复。")
+            seen.add((kind,name,tok))
+
+
+def prepare_restored_aggregate(bundle,work,state,store,exported,staged):
+    validate_substore_export(exported)
+    if bridge:=store.get("bridge"):
+        if bridge["source"]!="vps-local-"+state["label"] or not any(row["name"]==bridge["source"] for row in exported["subs"]):
+            raise Stop("包内缺少已登记的受管聚合桥接来源。")
+        port(str(bridge["port"]))
+    publication=store.get("publication")
+    if not publication:
+        return None
+    if publication.get("origin_nets"):
+        raise Stop("橙云聚合恢复需要独立回源授权与验证。")
+    domain=publication["domain"]
+    if ip_identity(domain):
+        domain=state["address"]
+        publication["domain"]=domain
+    else:
+        verify_direct_dns(host(domain),selected_addresses(state))
+    records=publication["collections"]
+    names={row["name"] for row in exported["collections"]}
+    if not records.keys()<=names or any(not SUB_SLUG.fullmatch(name) or
+                                       not re.fullmatch(r"[A-Za-z0-9_-]{32,96}",item.get("secret",""))
+                                       or type(item.get("enabled")) is not bool for name,item in records.items()):
+        raise Stop("受管聚合发布的集合身份或授权记录不一致。")
+    staged["staged"].append(port(str(publication["port"])))
+    return restore_certificate(bundle,work,BASE/"aggregate",[domain],"aggregate")
+
+
+def check_restore_target(original,staged,publication):
+    firewall_conflict()
+    if CERTS.exists() or (BASE/"aggregate").exists() or (BASE/"substore-bridge").exists():
+        raise Stop("目标已有证书或聚合发布配置，请使用专用空目标。")
+    ports=[staged["panel_port"],staged["sub_port"],*staged["staged"]]
+    if publication:
+        ports.append(publication["port"])
+        if publication.get("bridge"):
+            ports.append(publication["bridge"]["port"])
+    if any(type(p) is not int or not 1024<=p<=65535 for p in ports) or len(ports)!=len(set(ports)):
+        raise Stop("恢复计划中的端口超出受管范围或互相冲突。")
+    occupied=used_ports()
+    if original is None:
+        require_fresh_install()
+    else:
+        if original.get("public") or original.get("staged") or original.get("plan") or original.get("admin_locked"):
+            raise Stop("目标已有业务或待处理的安装，不能自动覆盖。")
+        verify_sui_version()
+        try:
+            with contextlib.closing(sqlite3.connect((DB/"s-ui.db").as_uri()+"?mode=ro",uri=True)) as db:
+                inventory=db.execute("SELECT EXISTS(SELECT 1 FROM inbounds) OR EXISTS(SELECT 1 FROM clients) OR EXISTS(SELECT 1 FROM services)").fetchone()
+        except sqlite3.Error as error:
+            raise Stop("无法确认目标的官方数据库为空。") from error
+        if inventory!=(0,):
+            raise Stop("目标面板已存在入站、用户或服务，保留原数据。")
+        inventory=listeners()
+        for number in (original["panel_port"],original["sub_port"]):
+            sockets=[item for (proto,p),items in inventory.items() if p==number for item in items]
+            if sockets and all('"sui"' in owner for _,owner in sockets):
+                occupied.discard(number)
+    if SUBSTATE.exists():
+        sub=json.loads(SUBSTATE.read_text())
+        if not publication or not sub.get("owned") or sub["port"]!=publication["port"]:
+            raise Stop("目标已有独立聚合配置，保留原服务。")
+        substore_health(sub)
+        if not listeners().get(("udp",sub["port"])):
+            occupied.discard(sub["port"])
+    if occupied.intersection(ports):
+        raise Stop("目标的 SSH 或其他应用占用恢复端口，未写入配置。")
+    for name in (FED_SERVICE,"viazen-aggregate.service","viazen-substore-bridge.service","viazen-substore.service.d/61-local-bridge.conf"):
+        if (UNITS/name).exists():
+            raise Stop("目标已有独立聚合、桥接或联合同步服务。")
+
+
+def restore_project_bundle(bundle,work):
+    items=bundle.getmembers()
+    root=str(BASE/"backups").lstrip("/")
+    records=[item.name for item in items if re.fullmatch(re.escape(root)+r"/sui-[0-9]{8}-[0-9]{6}-[a-f0-9]{4}\.json",item.name)]
+    if len(records)!=1:
+        raise Stop("恢复包必须包含唯一的 ViaZen 官方数据库备份记录。")
+    metadata=json.loads(recovery_member(bundle,records[0],1024**2))
+    source=metadata["state"]
+    database=recovery_member(bundle,records[0][:-5]+".db",64*1024**2)
+    if metadata.get("sui")!=SUI_VERSION or source.get("version")!=VERSION or hashlib.sha256(database).hexdigest()!=metadata.get("sha256"):
+        raise Stop("恢复包数据库的版本或完整性不符。")
+    target=restore_target(source)
+    staged={**target,"staged":sorted(set(target["plan"].values())),"phase":"跨机恢复待复查","public":False}
+    candidate=work/"candidate.db"
+    atomic(candidate,database)
+    adapt_restored_database(candidate,source,target)
+    certificate=restore_certificate(bundle,work,CERTS,sorted({target["domain"],sub_host(target)}),"native")
+    saved_store=recovery_member(bundle,str(SUBSTATE).lstrip("/"),1024**2,optional=True)
+    publication=json.loads(saved_store) if saved_store else None
+    saved_fed=recovery_member(bundle,str(FEDSTATE).lstrip("/"),1024**2,optional=True)
+    fed_restore=fed_validate_state(json.loads(saved_fed)) if saved_fed else None
+    exported,aggregate_tls=None,None
+    if publication:
+        if not publication.get("owned"):
+            raise Stop("外部管理的聚合实例须由原管理员迁移。")
+        exported=json.loads(recovery_member(bundle,"official-substore/sources-and-collections.json",8*1024**2))
+        aggregate_tls=prepare_restored_aggregate(bundle,work,target,publication,exported,staged)
+    original=current() if STATE.exists() else None
+    check_restore_target(original,staged,publication)
+    print("目标地址","、".join(selected_addresses(target)),"，保留原订阅身份，管理后台回到 SSH 回环。")
+    if source.get("certificate_source","").startswith("acme:"):
+        print("源机为自动续期。请在目标重新登记证书续期和对应授权。")
+    if not confirm("在独立目标机恢复受管配置，保留当前 SSH 与其他系统规则"):
+        return
+    if original is None:
+        options={key:target[key] for key in ("address","address6","domain","subscription_domain","label","zone") if key in target}
+        original=install(options,restore_ports=(target["panel_port"],target["sub_port"]))
+    if publication and not SUBSTATE.exists():
+        substore_install(planned_port=publication["port"])
+    prepared_store=json.loads(SUBSTATE.read_text()) if publication else None
+    if prepared_store:
+        api=SubStore(prepared_store)
+        if prepared_store.get("bridge") or prepared_store.get("publication") or api.call("/api/subs") or api.call("/api/collections") or api.call("/api/tokens"):
+            raise Stop("自动跨机恢复只使用空的本机受管聚合实例。")
+    checkpoint=snapshot_restore_target(original)
+    token_result=(0,0)
+    try:
+        refresh_guard(staged)
+        save(staged)
+        operation(["systemctl","stop","s-ui.service"])
+        replace_recovery_database(candidate)
+        copy_tls(staged,*certificate[0])
+        (BASE/"initial-admin").unlink(missing_ok=True)
+        initial=recovery_member(bundle,str(BASE/"initial-admin").lstrip("/"),4096,optional=True)
+        if initial:
+            atomic(BASE/"initial-admin",initial)
+        operation(["systemctl","start","s-ui.service"])
+        sui_probe(staged,(SUI_VERSION,CORE_VERSION))
+        panel=Panel(staged,use_initial=True)
+        nodes=[panel.inbound(row["id"]) for row in panel.rows("inbounds") if row["tag"] in target["plan"]]
+        if {node["tag"]:node.get("listen_port") for node in nodes}!=target["plan"]:
+            raise Stop("恢复后的官方入站与目标端口不一致。")
+        actual=listeners()
+        if any((protocol,node["port"]) not in actual for node in target["access"].values()
+               for protocol in ("tcp","udp") if node["transport"] in (protocol,"both")):
+            raise Stop("恢复后的节点未实际监听所需协议。")
+        identifier=native_client(panel,{**staged,"public":True})
+        verify_subscriptions(staged,panel,identifier,nodes)
+        if target.get("xray_client"):
+            check_uri_body(subscription(staged,target["xray_client"]))
+        if prepared_store:
+            token_result=restore_aggregate(prepared_store,exported,publication,staged,aggregate_tls)
+            if fed_restore:
+                fed_restore_state(fed_restore,target,json.loads(SUBSTATE.read_text()))
+        target["certificate_source"]=certificate[1]
+        refresh_guard(target)
+        save(target)
+    except (Stop,OSError,ValueError,KeyError,TypeError,KeyboardInterrupt):
+        rollback_project_restore()
+        raise
+    shutil.rmtree(checkpoint)
+    if fed_restore:
+        try:
+            synced=fed_sync_now(force_reconcile=True,timeout=8)
+            print(f"联合聚合状态已恢复并完成同步（在线成员 {len(synced.get('members',{}))}，永久移除记录 {len(synced.get('removed',{}))}）。")
+        except (Stop,OSError,ValueError) as exc:
+            print(f"联合聚合状态已恢复，待对端可达后自动同步（当前提示：{exc}）。")
+    print("跨机恢复通过官方对象、节点及受信订阅读回。请从实际客户端验收。")
+    if any(token_result):
+        restored,skipped=token_result
+        print(f"官方来源和集合的分享 Token 已恢复 {restored} 条，跳过失效或无法安全还原的 {skipped} 条。")
+        print("要沿用原 /share/ 地址，请用菜单 05 → 10 恢复同一 HTTPS 域名和端口，再从客户端验证。")
+
+def renew_check(state):
+    cert=CERTS/"fullchain.pem"
+    key=CERTS/"privkey.pem"
+    base_tls(state,cert,key)
+    mode=state.get("certificate_source","")
+    if mode=="import":
+        print("当前使用导入的证书。请在到期前按原签发方式更新。")
+    else:
+        timer="viazen-acme.timer" if mode.startswith("acme:") else "certbot.timer"
+        if mode.startswith("acme:"):
+            registered=(ACME/"registry"/(mode[5:]+".json")).is_file()
+            print("ViaZen ACME 续期登记", "已找到" if registered else "未找到")
+        print(timer,"活动" if active(timer) else "未活动，请检查")
+        fields=output(["systemctl","show",timer,"-p","LastTriggerUSec","-p","NextElapseUSecRealtime"],check=False)
+        for line in fields.splitlines():
+            key,_,value=line.partition("=")
+            if key in ("LastTriggerUSec","NextElapseUSecRealtime"):
+                print("最近触发" if key=="LastTriggerUSec" else "下次计划",value or "未记录")
+        result=output(["systemctl","show",timer.replace(".timer",".service"),"-p","Result","--value"],check=False)
+        if result and "LastTriggerUSec=" in fields:
+            print("服务最近结果字段",result,"· 是否已签发新证书需核对实际证书生效记录")
+    print("当前证书身份、剩余有效期、信任链和私钥均通过检查。")
+
+
+def validate_reality_target(name,state):
+    if name==state["domain"]:
+        raise Stop("Reality 握手目标须是已获准单独使用的 TLS 站点。")
+    addresses=dns_addresses(name)
+    if not addresses:
+        raise Stop("本机 DNS 未解析到 Reality 握手目标。")
+    own={state.get("address"),state.get("address6")}
+    blocked_nets=tuple(map(ipaddress.ip_network,BOUNDARY))
+    for address in addresses:
+        ip=ipaddress.ip_address(address)
+        if address in own or not ip.is_global or ip.is_multicast or any(ip in net for net in blocked_nets):
+            raise Stop("Reality 握手目标必须解析为公网地址。")
+    config=ssl.create_default_context()
+    config.minimum_version=ssl.TLSVersion.TLSv1_3
+    config.set_alpn_protocols(["h2"])
+    outcomes=set()
+    deadline=time.monotonic()+15
+    for address in sorted(addresses):
+        delay=min(5,deadline-time.monotonic())
+        if delay<=0:
+            break
+        try:
+            with socket.create_connection((address,443),timeout=delay) as raw:
+                with config.wrap_socket(raw,server_hostname=name) as channel:
+                    if channel.selected_alpn_protocol()=="h2":
+                        return
+                    outcomes.add("目标未协商 HTTP/2")
+        except ssl.SSLCertVerificationError:
+            outcomes.add("目标证书链或 SNI 身份校验失败")
+        except ssl.SSLError:
+            outcomes.add("TLS 1.3 握手失败")
+        except OSError:
+            outcomes.add("无法连接目标 TCP 443")
+    raise Stop("Reality 目标未通过预检："+"、".join(sorted(outcomes) or ["检测超时"])+"。可更换获授权的目标后续接。")
+
+
+def saved_reality_candidates():
+    try:
+        source=private_record(BASE/"reality-candidates.json")
+        data=json.loads(source) if source is not None else []
+        if isinstance(data,list) and all(isinstance(name,str) for name in data):
+            return list(dict.fromkeys(host(name) for name in data))[:20]
+    except (OSError,ValueError,Stop):
+        print("已保存候选读取失败，请核对私有文件或手工填写获授权的目标。")
+    return []
+
+
+def parse_reality_source(data):
+    if len(data)>REALITY_SOURCE_LIMIT:
+        raise ValueError("REALITY resource is too large")
+    lines=data.decode("utf-8").splitlines()
+    starts=[i for i,line in enumerate(lines) if re.match(r"[ \t]*domains\b",line)]
+    if len(starts)!=1 or lines[starts[0]].strip()!="domains=(":
+        raise ValueError("unrecognized REALITY resource format")
+    names=set()
+    for line in lines[starts[0]+1:]:
+        row=line.strip()
+        if row==")":
+            if not names:
+                raise ValueError("empty REALITY resource")
+            return sorted(names)
+        if not row or row.startswith("#"):
+            continue
+        if not re.fullmatch(r'"[A-Za-z0-9.-]+"(?:[ \t]+"[A-Za-z0-9.-]+")*',row):
+            raise ValueError("invalid REALITY resource entry")
+        for name in re.findall(r'"([A-Za-z0-9.-]+)"',row):
+            name=name.lower().removesuffix(".")
+            if not HOST_RE.fullmatch(name):
+                raise ValueError("invalid REALITY resource hostname")
+            names.add(name)
+        if len(names)>128:
+            raise ValueError("too many REALITY resource entries")
+    raise ValueError("incomplete REALITY resource")
+
+
+def fetch_reality_source():
+    result=operation(["curl","--disable","--silent","--show-error","--fail","--noproxy","*",
+                      "--proto","=https","--connect-timeout","4","--max-time","10",
+                      "--max-filesize",str(REALITY_SOURCE_LIMIT),"--limit-rate","16K","--write-out","%{http_code}",
+                      "--",REALITY_SOURCE],name="同步 REALITY 候选资料",timeout=12)
+    if result.stdout[-3:]!=b"200":
+        raise Stop("REALITY 候选资料需要来自固定 HTTPS 来源的 HTTP 200 响应。")
+    data=result.stdout[:-3]
+    return parse_reality_source(data)
+
+
+def reality_list_hash(names):
+    return hashlib.sha256("".join(name+"\n" for name in names).encode("ascii")).hexdigest()
+
+
+def read_reality_record(path,now):
+    try:
+        source=private_record(path,limit=REALITY_SOURCE_LIMIT)
+        if source is None:
+            return None
+        record=json.loads(source)
+        names=record["names"]
+        synced=record["synced_at"]
+        if (set(record)!={"source","synced_at","names","sha256"} or record["source"]!=REALITY_SOURCE
+                or type(synced) is not int or not 0<synced<=now or not isinstance(names,list)
+                or not 1<=len(names)<=128 or any(not isinstance(n,str) or not HOST_RE.fullmatch(n) for n in names)
+                or names!=sorted(set(names)) or record["sha256"]!=reality_list_hash(names)):
+            return None
+        return record
+    except (OSError,ValueError,KeyError,TypeError):
+        return None
+
+
+def reality_candidates():
+    cache=BASE/"reality-upstream.json"
+    now=int(time.time())
+    cached=read_reality_record(cache,now)
+    source="内置参考与本机动态缓存"
+    if not cached or now-cached["synced_at"]>=REALITY_CACHE_TTL:
+        try:
+            names=fetch_reality_source()
+        except (Stop,ValueError):
+            if not cached:
+                return list(REALITY_CANDIDATES),"发行版内置参考（同步失败）",None
+            source="内置参考与最近有效动态缓存（同步失败）"
+        else:
+            cached={"source":REALITY_SOURCE,"synced_at":int(time.time()),"names":names,
+                    "sha256":reality_list_hash(names)}
+            source="内置参考与本次上游同步"
+            try:
+                atomic(cache,json.dumps(cached)+"\n")
+            except OSError:
+                print("本次候选获取成功，请检查本机私有缓存写入权限或磁盘空间。")
+    return sorted(set(REALITY_CANDIDATES).union(cached["names"])),source,cached["synced_at"]
+
+
+def show_reality_candidates():
+    names,source,synced=reality_candidates()
+    stamp=time.strftime("%Y-%m-%d %H:%M:%S UTC",time.gmtime(synced)) if synced else "内置资料核对日期 "+REALITY_SNAPSHOT_DATE
+    print(f"REALITY 候选资料 · {source} · {stamp} · {len(names)} 项。获授权后才由当前 VPS 检测。")
+    for index,name in enumerate(names,1):
+        print(index,name)
+    return names
+
+
+def reality_candidate_menu(state):
+    show_reality_candidates()
+    saved=saved_reality_candidates()
+    for index,name in enumerate(saved,1):
+        print(index,name,"已保存，由使用者确认授权")
+    if current_target:=state.get("wizard",{}).get("reality_target"):
+        print("当前计划选用",current_target)
+    else:
+        print("已部署节点的实际握手目标以 S-UI 的 TLS 模板为准。")
+    action=menu_choice("1 添加候选；2 编辑候选；3 删除候选；4 检查候选；0 返回",range(5),0)
+    if action=="0":
+        return
+    if action in ("2","3","4"):
+        if not saved:
+            raise Stop("没有用户已保存的候选。")
+        index=int(menu_choice("候选编号",range(1,len(saved)+1)))-1
+        if action=="4":
+            validate_reality_target(saved[index],state)
+            print(saved[index],"通过 TLS 1.3 证书身份校验和 HTTP/2 握手。")
+            return
+    if action=="3":
+        if not confirm("仅从候选资料删除 "+saved[index]+"，原入站不变"):
+            return
+        saved.pop(index)
+    else:
+        name=host(ask("输入已获授权的 TLS 站点",saved[index] if action=="2" else None))
+        if not confirm("已取得站点使用授权并保存至本机私有候选列表"):
+            return
+        validate_reality_target(name,state)
+        if action=="2":
+            saved[index]=name
+        elif len(saved)>=20 and name not in saved:
+            raise Stop("本机最多保存 20 个候选，请先删除不用的资料。")
+        else:
+            saved.append(name)
+    atomic(BASE/"reality-candidates.json",json.dumps(list(dict.fromkeys(saved)))+"\n")
+    print("候选资料已更新。运行中的入站配置保持原样。")
+
+
+def choose_reality_target(state,previous=None,*,allow_pending=False):
+    if previous:
+        try:
+            validate_reality_target(previous,state)
+        except Stop as error:
+            print(previous,error)
+            if not allow_pending:
+                raise
+        else:
+            measured=time.strftime("%Y-%m-%d %H:%M:%S UTC",time.gmtime())
+            print("复用已验证的 Reality 目标",previous,"· 本机复检通过",measured)
+            return previous
+    names=show_reality_candidates()
+    saved=saved_reality_candidates()
+    default=",".join(saved[:5]) or None
+    if saved:
+        print("用户已保存候选", "、".join(saved),"· 回车复检前五项")
+    value=ask("Reality：输入获授权域名或候选编号（逗号分隔，最多五个）；0 跳过待续接",default)
+    if value in ("", "0"):
+        if allow_pending:
+            print("Reality 保留待续接，其他已选协议继续。")
+            return ""
+        raise Stop("Reality 尚缺获授权的握手目标。")
+    entries=value.split(",")
+    if len(entries)>5:
+        if not allow_pending:
+            raise Stop("每次最多验证五个目标。")
+        print("每次最多验证五个目标。REALITY 保留待续接。")
+        return ""
+    choices={str(i):name for i,name in enumerate(names,1)}
+    try:
+        names=list(dict.fromkeys(choices[entry.strip()] if entry.strip() in choices else host(entry)
+                                 for entry in entries))
+    except Stop as exc:
+        if not allow_pending:
+            raise
+        print(exc,"REALITY 保留待续接。")
+        return ""
+    new_names=[name for name in names if name not in saved]
+    if new_names and not confirm("已获准使用 Reality 目标 "+"、".join(new_names)):
+        if allow_pending:
+            print("Reality 目标未获确认，保留待续接。")
+            return ""
+        raise Stop("Reality 目标未获确认。")
+    eligible=[]
+    for name in names:
+        started=time.monotonic()
+        try:
+            validate_reality_target(name,state)
+        except Stop as error:
+            print(name,error)
+        else:
+            eligible.append(name)
+            elapsed=round((time.monotonic()-started)*1000)
+            measured=time.strftime("%Y-%m-%d %H:%M:%S UTC",time.gmtime())
+            print(f"{len(eligible)} {name}：{measured} 本机 TLS 1.3 与 HTTP/2 预检通过，耗时 {elapsed} ms")
+    if not eligible:
+        if allow_pending:
+            print("没有通过检测的 Reality 目标，保留待续接。")
+            return ""
+        raise Stop("候选均未通过。请修正授权目标后继续。")
+    print("按输入顺序推荐首个通过项。此结果只表示服务器到握手目标的检查。")
+    selection=menu_choice("选用已通过预检的候选编号",range(1,len(eligible)+1),1) if len(eligible)>1 else "1"
+    chosen=eligible.pop(int(selection)-1)
+    if chosen not in saved or any(name not in saved for name in eligible):
+        if confirm("保存本次已获授权并通过检测的候选，供下次选用"):
+            options=list(dict.fromkeys([chosen,*eligible,*saved]))
+            if len(options)>20:
+                print("候选列表已满。可从 11 → 8 维护后保存。")
+            else:
+                atomic(BASE/"reality-candidates.json",json.dumps(options)+"\n")
+    return chosen
+
+
+def mode_selection(ip_mode=False):
+    recommended=SMART_IP if ip_mode else SMART_DOMAIN
+    light=IP_LIGHT if ip_mode else LIGHT
+    legacy=IP_CANDIDATES if ip_mode else LOCAL_TESTED
+    print(f"1 当前推荐 {len(recommended)} 种  2 历史轻量 {len(light)} 种  3 全部兼容  4 自定义  5 历史兼容 {len(legacy)} 种")
+    choice=ask("方案",1)
+    if choice=="1":
+        return edit_modes([(k,1) for k in recommended],ip_mode)
+    if choice=="3":
+        return edit_modes([(k,1) for k in ALL_COMPATIBLE if not ip_mode or k in IP_CANDIDATES],ip_mode)
+    if choice=="2":
+        return edit_modes([(k,1) for k in light],ip_mode)
+    if choice=="5":
+        return edit_modes([(k,1) for k in legacy],ip_mode)
+    if choice!="4":
+        raise Stop("无效方案。")
+    return edit_modes([],ip_mode)
+
+
+def smart_protocol_selection(ip_mode,ip_light):
+    for color,title,note in (
+        ("32","[1] 智能推荐（日常主力 · TCP＋UDP）","日常使用、下载及备用连接。"),
+        ("34","[2] 进阶兼容（经典兼容 · 备用）","多设备或路由器按需加选。"),
+        ("33","[3] 完全部署（完整协议 · 专项扩展）","预选本环境可部署组合，按需删选；以下计划确认后才启用。"),
+        ("","[4] 自定义部署（自由选择）","自行选择协议、数量和增强功能，端口在计划中核对。"),
+    ):
+        print(terminal_style(title,color))
+        print("  "+terminal_style(note,"90"))
+    tier=menu_choice("智能部署阶梯",range(1,5),1)
+    if ip_light:
+        print("轻量公网 IP：仅 Reality 或 SS2022；完成可信证书后可升级 HTTPS。")
+        modes=IP_LIGHT if tier!="4" else ()
+        return tier,edit_modes([(key,1) for key in modes],True,allowed=IP_LIGHT,add_choices=True)
+    recommended=SMART_IP if ip_mode else SMART_DOMAIN
+    print("推荐使用 TCP 与 UDP；WS 和 gRPC 可按客户端用途加入，CDN 另选。")
+    if not ip_mode and tier in ("1","2") and ask("目标客户端：1 通用；2 仅 v2rayNG 常规订阅",1)=="2":
+        recommended=tuple(key for key in recommended if key not in ("anytls","naive"))
+        print("v2rayNG 常规订阅预选已排除 AnyTLS 和 Naive；可输入 +ws 补充 VLESS WebSocket + TLS。")
+    modes={"1":recommended,"2":(*recommended,"trojan"),"3":ALL_COMPATIBLE,"4":()}[tier]
+    return tier,edit_modes([(key,1) for key in modes if not ip_mode or key in IP_CANDIDATES],ip_mode,add_choices=True)
+
+
+def terminal_style(text, color):
+    if color and sys.stdout.isatty() and os.environ.get("TERM") not in (None,"","dumb") and "NO_COLOR" not in os.environ:
+        return f"\033[{color}m{text}\033[0m"
+    return text
+
+
+def print_protocol(code, *, role="direct", prefix="", detail=""):
+    title=NAMES[code][0]
+    label,note=protocol_usage(code,role)
+    if role=="cdn":
+        title="CDN "+title
+    elif role=="tunnel":
+        title="Tunnel "+title
+    print(f"{prefix}{title}【{label}】{detail}")
+    print("  "+terminal_style(note,"90"))
+
+
+def protocol_usage(code,role="direct"):
+    if role=="cdn":
+        return ("CDN兼容" if code=="trojan-ws" else "CDN备用","需 CDN 和回源实际可用，效果取决于网络。")
+    if role=="tunnel":
+        return "隧道备用","依赖现有连接器及客户端支持。"
+    return PROTOCOL_USAGE[code]
+
+
+def edit_modes(default,ip_mode,*,allowed=None,add_choices=False):
+    if default:
+        print("预选", "、".join(NAMES[key][0] for key,_ in default))
+    for key in NAMES:
+        if (not ip_mode or key in IP_CANDIDATES) and (allowed is None or key in allowed):
+            print_protocol(key,prefix=key+" ")
+    example="reality,ss2022*2" if allowed is not None else "hy2,tuic,ws*2"
+    suffix="；回车采用上述预选" if default else ""
+    if add_choices and default:
+        suffix+="；以 + 开头在预选上增加或调整，例如 +ws*2"
+    value=ask(f"按逗号选择，如 {example}"+suffix)
+    if add_choices and default and value.startswith("+"):
+        choices=dict(default)
+        choices.update(parse_modes(value[1:],ip_mode))
+        value=""
+        default=list(choices.items())
+    modes=parse_modes(value,ip_mode) if value or not default else default
+    if allowed is not None and any(key not in allowed for key,_ in modes):
+        raise Stop("无证书轻量入口仅支持 Reality 和 Shadowsocks 2022，请重新选择。")
+    return modes
+
+
+def parse_modes(value,ip_mode):
+    requested=value.split(",")
+    output_modes={}
+    for value in requested:
+        mode,sep,multiplier=value.strip().partition("*")
+        if mode not in NAMES or (ip_mode and mode not in IP_CANDIDATES) or (sep and (not multiplier.isascii() or not multiplier.isdigit())):
+            raise Stop("发现未知协议或数量。")
+        count=int(multiplier) if sep else 1
+        if not 1<=count<=8 or mode in output_modes:
+            raise Stop("每个协议可选 1 到 8 个节点，每个协议只填写一次。")
+        output_modes[mode]=count
+    return list(output_modes.items())
+
+
+def node_label(code):
+    return {"ws":"VLESS-WS","reality-grpc":"REALITY-GRPC","trojan-ws":"TROJAN-WS",
+            "tls-vision":"VLESS-TLS-VISION","vless-grpc":"VLESS-GRPC"}.get(code,code.upper())
+
+
+def node_tags(state,code,number,role="direct"):
+    prefix="" if role=="direct" else role+"-"
+    technical=f"{state['label'].upper()}-{prefix.upper()}{node_label(code)}-{number:02d}"
+    legacy=f"viazen-{state['label']}-{prefix}{code}-{number:02d}"
+    scene="【"+protocol_usage(code,role)[0]+"】"+technical
+    custom=state.get("node_titles",{}).get(technical)
+    preferred=(custom or scene) if state.get("node_naming") in ("scene","custom") else technical
+    return preferred,{technical,legacy,scene,preferred}
+
+
+def configure_node_names(state,modes,roles):
+    choice=menu_choice("新节点名称：1 按用途自动命名；2 技术名称；3 自定义名称",range(1,4),1)
+    state["node_naming"]={"1":"scene","2":"technical","3":"custom"}[choice]
+    if choice!="3":
+        return
+    titles={}
+    planned=[(code,number,"direct") for code,count in modes for number in range(1,count+1)]
+    planned.extend(("ws",1,role) for role in roles)
+    defaults={node_tags(state,code,number,role)[0] for code,number,role in planned}
+    used=set()
+    for code,number,role in planned:
+        default,_=node_tags(state,code,number,role)
+        name=ask("客户端显示名称",default)
+        if len(name)>80 or name in used or name!=default and name in defaults:
+            raise Stop("节点名称须为唯一的 1 至 80 字符，不能占用另一个节点的默认名称。")
+        used.add(name)
+        if name!=default:
+            technical=node_tags({**state,"node_naming":"technical"},code,number,role)[0]
+            titles[technical]=name
+    state["node_titles"]=titles
+
+
+def plan_nodes(state,panel,modes,role="direct",*,automatic=False):
+    old={item["tag"]:item for item in panel.rows("inbounds")}
+    taken=used_ports() | {item["listen_port"] for item in old.values() if item.get("listen_port")}
+    taken.update((state["panel_port"],state["sub_port"]))
+    taken.update(p for rule in state.get("port_rules",{}).values() for p in rule.get("closed",[]))
+    automatic_direct=automatic and role=="direct" and state.get("wizard",{}).get("smart")
+    layout=state.get("wizard",{}).get("ports",{}).get("direct",{}) if automatic_direct else {}
+    if automatic_direct:
+        taken.update(smart_reserved_ports(state))
+    result=[]
+    for key,count in modes:
+        for number in range(1,count+1):
+            tag,known=node_tags(state,key,number,role)
+            if known.intersection(old):
+                print(tag,"已存在，保留所有面板设置。")
+                continue
+            if role!="direct":
+                chosen=ingress(state,role)["port"]
+            elif key in layout:
+                chosen=layout[key][number-1]
+            else:
+                candidate=next((p for p in range(24401,24591) if p not in taken),None)
+                if candidate is None:
+                    raise Stop("默认端口范围已无空闲端口，可在自定义方案指定其他端口。")
+                chosen=candidate if automatic else port(ask(f"{NAMES[key][0]} 第 {number} 个节点端口",candidate))
+            if chosen in taken:
+                raise Stop(f"端口 {chosen} 已占用。未开始写入。")
+            taken.add(chosen)
+            result.append((key,tag,chosen))
+    return result
+
+
+def keypair(panel):
+    items=panel.call("keypairs?k=reality")
+    if not isinstance(items,list) or len(items)!=2:
+        raise Stop("官方 API 未返回 Reality 密钥。")
+    result=[str(item).partition(": ")[2] for item in items]
+    if any(not re.fullmatch(r"[A-Za-z0-9_-]{43}",value) for value in result):
+        raise Stop("官方生成的 Reality 密钥格式不符。")
+    return result
+
+
+def verify_tls_profile(profile,identity,target="",paths=None):
+    srv=profile.get("server") or {}
+    cli=profile.get("client") or {}
+    if not srv.get("enabled") or not cli.get("enabled") or cli.get("insecure"):
+        raise Stop("TLS 模板未启用或允许跳过证书验证。")
+    if not target:
+        if (srv.get("reality") or {}).get("enabled") or (cli.get("reality") or {}).get("enabled"):
+            raise Stop("普通 TLS 入站引用了 Reality 模板。")
+        if paths and tuple(srv.get(field) for field in ("certificate_path","key_path"))!=tuple(map(str,paths)):
+            raise Stop("普通 TLS 模板的证书或私钥路径不匹配。")
+        if (srv.get("server_name") or cli.get("server_name") or identity)!=identity:
+            raise Stop("普通 TLS 模板的客户端身份与公布地址不符。")
+        return
+    server=srv.get("reality") or {}
+    client=cli.get("reality") or {}
+    handshake=server.get("handshake") or {}
+    public,short=client.get("public_key"),client.get("short_id")
+    utls=cli.get("utls") or {}
+    private=server.get("private_key","")
+    short_ids=server.get("short_id")
+    if (not server.get("enabled") or not client.get("enabled") or handshake.get("server")!=target
+            or handshake.get("server_port")!=443 or srv.get("server_name")!=target or cli.get("server_name")!=target
+            or not utls.get("enabled") or not utls.get("fingerprint") or not reality_parameters(public,short)
+            or not isinstance(short_ids,list) or short not in short_ids
+            or not isinstance(private,str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}",private)):
+        raise Stop("Reality 模板的目标、SNI、指纹、密钥格式或 Short ID 不一致。")
+    # RFC 8410 X25519 PKCS#8/SPKI. Keep the raw key out of process arguments and output.
+    pkcs8=bytes.fromhex("302e020100300506032b656e04220420")+decode_node_base64(private.encode("ascii"))
+    try:
+        result=subprocess.run(["openssl","pkey","-inform","DER","-pubout","-outform","DER"],
+                              input=pkcs8,capture_output=True,timeout=5,check=False)
+    except (OSError,subprocess.TimeoutExpired):
+        raise Stop("无法用 OpenSSL 核对 Reality 密钥对。") from None
+    expected=bytes.fromhex("302a300506032b656e032100")+decode_node_base64(public.encode("ascii"))
+    if result.returncode or not secrets.compare_digest(result.stdout,expected):
+        raise Stop("Reality 客户端公钥与服务端私钥不匹配。")
+
+
+def tls_profile(panel,state,cert,key,target="",role="direct"):
+    title=" TLS" if role=="direct" else " "+role.upper()+" TLS"
+    name="ViaZen "+state["label"]+(" Reality" if target else title)
+    existing=[i for i in panel.rows("tls") if i["name"]==name]
+    if len(existing)>1:
+        raise Stop("存在同名 TLS 模板，请从面板核对。")
+    if existing:
+        saved=existing[0]
+        verify_tls_profile(saved,ingress(state,role)["host"],target,(cert,key) if not target else None)
+        return saved["id"], False
+    if target:
+        private,public=keypair(panel)
+        short=secrets.token_hex(8)
+        srv={"enabled":True,"server_name":target,
+             "reality":{"enabled":True,"handshake":{"server":target,"server_port":443},"private_key":private,"short_id":[short]}}
+        cli={"enabled":True,"server_name":target,"utls":{"enabled":True,"fingerprint":"chrome"},
+             "reality":{"enabled":True,"public_key":public,"short_id":short}}
+    else:
+        srv={"enabled":True,"certificate_path":str(cert),"key_path":str(key)}
+        cli={"enabled":True,"server_name":ingress(state,role)["host"]}
+    panel.put("tls","new",{"name":name,"server":srv,"client":cli})
+    matches=[x for x in panel.rows("tls") if x["name"]==name and x.get("server")==srv and x.get("client")==cli]
+    if len(matches)!=1:
+        raise Stop("TLS 记录未通过回读验证。")
+    return matches[0]["id"], True
+
+
+def client_credentials(config,kind):
+    fields={"vless":("uuid",),"tuic":("uuid","password"),"naive":("username","password"),
+            "shadowsocks":("password",)}
+    row=config.get("shadowsocks16" if kind=="shadowsocks" else kind) or {}
+    if not isinstance(row,dict):
+        raise Stop("官方客户端的 "+kind+" 认证结构不匹配。")
+    auth={key:row.get(key) for key in fields.get(kind,("password",))}
+    if any(not isinstance(value,str) or not value for value in auth.values()):
+        raise Stop("官方客户端缺少 "+kind+" 必要的认证字段。")
+    try:
+        if "uuid" in auth:
+            auth["uuid"]=str(uuid.UUID(auth["uuid"]))
+        if kind=="shadowsocks" and len(base64.b64decode(auth["password"],validate=True))!=16:
+            raise ValueError
+    except ValueError:
+        raise Stop("官方客户端的 "+kind+" 认证格式不匹配。") from None
+    return auth
+
+
+def native_client(panel,state,needed=()):
+    client=state.get("client_name")
+    if not client:
+        client=secrets.token_urlsafe(30)
+        state["client_name"]=client
+        save(state)
+    rows=[entry for entry in panel.rows("clients") if entry.get("name")==client]
+    if rows:
+        if len(rows)!=1 or not rows[0].get("enable"):
+            raise Stop("原有订阅客户端被停用或出现重名，已保留面板配置。")
+        identifier=rows[0]["id"]
+        kinds={NAMES[mode][1] for mode in needed}
+        if kinds:
+            detail=panel.call(f"clients?id={identifier}")["clients"]
+            if len(detail)!=1 or detail[0].get("id")!=identifier or not isinstance(detail[0].get("config"),dict):
+                raise Stop("无法读取既有订阅客户端的认证配置。")
+            row=detail[0]
+            config=dict(row["config"])
+            if "trojan" in kinds and "trojan" not in config:
+                config["trojan"]={"name":client,"password":secrets.token_urlsafe(28)}
+            for kind in sorted(kinds):
+                client_credentials(config,kind)
+            if config!=row["config"]:
+                panel.put("clients","edit",dict(row,config=config))
+                actual=panel.call(f"clients?id={identifier}")["clients"][0]
+                if actual.get("config")!=config or actual.get("inbounds")!=row.get("inbounds"):
+                    raise Stop("扩展 Trojan 凭据后回读不匹配。请从备份核对。")
+        return identifier
+    if state.get("public"):
+        raise Stop("原订阅客户端已被修改或删除。应由管理员检查，ViaZen 不重置授权。")
+    configs={k:{"name":client,"password":secrets.token_urlsafe(28)} for k in ("hysteria2","anytls","trojan")}
+    configs["tuic"]={"name":client,"uuid":str(uuid.uuid4()),"password":secrets.token_urlsafe(28)}
+    configs["vless"]={"name":client,"uuid":str(uuid.uuid4()),"flow":"xtls-rprx-vision"}
+    configs["naive"]={"username":client,"password":secrets.token_urlsafe(28)}
+    configs["shadowsocks16"]={"name":client,"password":base64.b64encode(secrets.token_bytes(16)).decode()}
+    remark=f"ViaZen {state['label'].upper()} Native" if state.get("node_naming") else state["label"]
+    panel.put("clients","new",{"name":client,"enable":True,"inbounds":[],"links":[],"config":configs,"remark":remark})
+    rows=[entry for entry in panel.rows("clients") if entry.get("name")==client and entry.get("enable")]
+    if len(rows)!=1:
+        raise Stop("未能确认新的订阅客户端。")
+    return rows[0]["id"]
+
+
+def inbound_data(state,mode,tag,port_number,cert_id,reality_id,role="direct",*,bandwidth=None):
+    name,published_port=endpoint(state,role,port_number)
+    node={"tag":tag,"type":NAMES[mode][1],"enable":True,"listen":ingress(state,role)["listen"],"listen_port":port_number,
+          "tls_id":0 if mode=="ss2022" else reality_id if mode in ("reality","reality-grpc") else cert_id,
+          "addrs":[{"server":name,"server_port":published_port}]}
+    if mode!="ss2022" and (type(node["tls_id"]) is not int or node["tls_id"]<=0):
+        raise Stop("已选入站缺少对应的官方 TLS 模板 ID。")
+    if mode=="tuic":
+        node["congestion_control"]="cubic"
+    elif mode=="ss2022":
+        node.update(method="2022-blake3-aes-128-gcm",password=base64.b64encode(secrets.token_bytes(16)).decode())
+    elif mode in ("ws","trojan-ws"):
+        node["transport"]={"type":"ws","path":"/"+secrets.token_hex(12)}
+    elif mode in ("reality-grpc","vless-grpc"):
+        node["transport"]={"type":"grpc","service_name":"vz-"+secrets.token_hex(12)}
+    elif mode=="naive":
+        node["network"]="tcp"
+    elif mode=="hy2" and bandwidth:
+        node.update(bandwidth)
+    return node
+
+
+def hy2_bandwidth():
+    value=ask("HY2 服务端上行,下行（Mbps，回车保持自适应）")
+    if not value:
+        return {}
+    fields=value.split(",")
+    if len(fields)!=2 or any(not field.isascii() or not field.isdecimal() or not 1<=int(field)<=1000 for field in fields):
+        raise Stop("请输入两个 1 至 1000 的实测带宽值，或留空使用自适应。")
+    print("S-UI 为客户端反向填入这对上下行速率。")
+    return dict(zip(("up_mbps","down_mbps"),map(int,fields)))
+
+
+def read_node_exports(state):
+    links,unchecked=check_uri_body(subscription(state,state["client_name"]))
+    sing=json.loads(subscription(state,state["client_name"],"json"))
+    nodes=sing.get("outbounds") if isinstance(sing,dict) else []
+    if not isinstance(nodes,list):
+        raise Stop("官方 sing-box 输出没有 outbounds。")
+    return nodes,links,unchecked
+
+
+def check_node_exports(inbound,config,profiles,exports):
+    kind=inbound["type"]
+    auth=client_credentials(config,kind)
+    if kind=="shadowsocks":
+        method=inbound.get("method")
+        if method!="2022-blake3-aes-128-gcm":
+            raise Stop("该 Shadowsocks 方法不属于本脚本受管的 SS2022 组合。")
+        try:
+            if len(base64.b64decode(inbound.get("password",""),validate=True))!=16:
+                raise ValueError
+        except (ValueError,TypeError):
+            raise Stop("SS2022 服务端密钥格式不匹配。") from None
+        auth={"method":method,"password":inbound["password"]+":"+auth["password"]}
+    tls_id=inbound.get("tls_id")
+    profile=profiles.get(tls_id)
+    if (kind=="shadowsocks" and tls_id) or (kind!="shadowsocks" and not profile):
+        raise Stop("入站 TLS 引用与协议不符。")
+    transport=inbound.get("transport") or {}
+    protocol=transport.get("type","")
+    flow=((config.get("vless") or {}).get("flow") or "") if kind=="vless" and tls_id and not protocol else ""
+    addrs=inbound.get("addrs") or []
+    if not addrs or not isinstance(inbound.get("out_json"),dict) or inbound["out_json"].get("type")!=kind:
+        raise Stop("入站缺少公布地址或官方出站定义。")
+    for address in addrs:
+        server,p=node_endpoint(address["server"],address["server_port"])
+        tls={}
+        server_reality={}
+        if profile:
+            srv,cli=profile.get("server") or {},profile.get("client") or {}
+            server_reality=srv.get("reality") or {}
+            target=(server_reality.get("handshake") or {}).get("server","") if server_reality.get("enabled") else ""
+            if server_reality.get("enabled") and not target:
+                raise Stop("Reality 模板缺少握手目标。")
+            verify_tls_profile(profile,server,target)
+            tls={**cli,**(address.get("tls") or {})}
+            if not tls.get("enabled") or tls.get("insecure") or tls.get("disable_sni"):
+                raise Stop("公布地址的 TLS 覆盖禁用身份检查或 SNI。")
+        sni=tls.get("server_name") or server
+        reality=(tls.get("reality") or {}) if server_reality.get("enabled") else {}
+        if reality and not reality.get("enabled"):
+            raise Stop("公布地址的 Reality 覆盖未启用。")
+        nodes,links,_=exports
+        matching=[node for node in nodes if isinstance(node,dict) and
+                  (node.get("type"),node.get("server"),node.get("server_port"))==(kind,server,p)]
+        if len(matching)!=1:
+            raise Stop("官方 sing-box 输出缺少唯一的入站端点。")
+        node=matching[0]
+        actual=node.get("tls") or {}
+        actual_reality=actual.get("reality") or {}
+        actual_transport=node.get("transport") or {}
+        fingerprint=(tls.get("utls") or {}).get("fingerprint")
+        exported_auth={key:node.get(key) for key in auth}
+        if "uuid" in auth:
+            exported_auth["uuid"]=str(uuid.UUID(exported_auth["uuid"]))
+        if (exported_auth!=auth or actual_transport.get("type","")!=protocol or
+                (kind=="vless" and (node.get("flow") or "")!=flow) or
+                any(actual_transport.get(field)!=transport[field] for field in
+                    ("type","path","service_name","max_early_data","early_data_header_name") if field in transport)):
+            raise Stop("官方 sing-box 输出的认证、Flow 或传输参数与入站不符。")
+        if (bool(actual.get("enabled"))!=bool(profile) or actual.get("insecure") or
+                (profile and (actual.get("server_name") or server)!=sni) or
+                (bool(actual_reality.get("enabled"))!=bool(reality)) or (reality and (
+                    actual_reality.get("public_key")!=reality.get("public_key") or
+                    actual_reality.get("short_id") not in (server_reality.get("short_id") or []) or
+                    (actual.get("utls") or {}).get("fingerprint")!=fingerprint))):
+            raise Stop("官方 sing-box 输出的 TLS 身份或 Reality 参数与入站不符。")
+        ws_host=""
+        if protocol=="ws":
+            ws_host=(transport.get("headers") or {}).get("Host") or (sni if profile else "")
+            if ws_host and (actual_transport.get("headers") or {}).get("Host")!=ws_host:
+                raise Stop("官方 sing-box 输出的 WebSocket Host 与入站不符。")
+        def matches_uri(link):
+            scheme,remote,port,credential,params=link
+            if (scheme,remote,port,credential)!=(kind,server,p,auth):
+                return False
+            if profile and (params.get("peer" if kind=="naive" else "sni") or server)!=sni:
+                return False
+            if any(params.get(field) in ("1","true") for field in ("insecure","allowInsecure","allow_insecure","skip-cert-verify")):
+                return False
+            if reality and (params.get("security")!="reality" or params.get("pbk")!=reality.get("public_key")
+                            or params.get("sid") not in (server_reality.get("short_id") or []) or params.get("fp")!=fingerprint):
+                return False
+            if kind=="vless" and (params.get("flow") or "")!=flow:
+                return False
+            if protocol=="ws":
+                path=transport.get("path") or "/"
+                early=transport.get("max_early_data")
+                if early and transport.get("early_data_header_name")=="Sec-WebSocket-Protocol":
+                    path+=("&" if "?" in path else "?")+f"ed={early}"
+                return (params.get("type")=="ws" and (params.get("path") or "/")==path
+                        and (not ws_host or params.get("host")==ws_host))
+            if protocol=="grpc":
+                return params.get("type")=="grpc" and params.get("serviceName","")==transport.get("service_name","")
+            return kind not in ("vless","trojan") or params.get("type","tcp")=="tcp"
+        if not any(matches_uri(link) for link in links):
+            raise Stop("官方分享 URI 缺少匹配的端点、认证、TLS 或传输参数。")
+
+
+def verify_subscriptions(state,panel,client_id,inbounds):
+    exports=read_node_exports(state)
+    if inbounds:
+        client=panel.call(f"clients?id={client_id}")["clients"][0]
+        profiles={item["id"]:item for item in panel.rows("tls")}
+        for inbound in inbounds:
+            try:
+                check_node_exports(inbound,client["config"],profiles,exports)
+            except (Stop,ValueError,KeyError,TypeError,AttributeError) as error:
+                raise Stop(inbound["tag"]+"： "+(str(error) if isinstance(error,Stop) else "官方参数结构不符。")) from None
+    yaml=subscription(state,state["client_name"],"clash")
+    if not re.search(br"(?m)^proxies:\s*$",yaml):
+        raise Stop("官方 Clash / Mihomo 输出缺少节点列表。")
+    subscription(state,secrets.token_urlsafe(30),reject=True)
+    if ipv6_enabled(state):
+        subscription(state,state["client_name"],connect_address=state.get("address6") or state["address"])
+    return len(exports[1])+exports[2]
+
+
+def check_listeners(state,planned,role="direct"):
+    if set((state["panel_port"],state["sub_port"])) - used_ports():
+        raise Stop("面板或订阅服务没有监听。")
+    for key,tag,port_number in planned:
+        expected=("tcp","udp") if NAMES[key][2]=="both" else (NAMES[key][2],)
+        for transport in expected:
+            family=["-6"] if ipv6_enabled(state) and role in ("direct","domain") else []
+            listing=output(["ss",*family,"-H","-lnt" if transport=="tcp" else "-Hlnu",f"sport = :{port_number}"])
+            if not listing:
+                raise Stop(f"{tag} 未发现预期的 {transport.upper()} 监听。")
+
+
+def edge_certificate(state,role,*,automatic=False,dns_token=""):
+    entry=ingress(state,role)
+    location=CERTS/role
+    cert,key=location/"fullchain.pem",location/"privkey.pem"
+    if cert.exists() and key.exists():
+        check_tls(cert,key,entry["host"])
+        verify_sui_tls_access(cert,key)
+        return cert,key,entry.get("certificate_source","import")
+    print("回源证书须覆盖",entry["host"],"并由系统信任。")
+    data,source=certificate_material([entry["host"]],role,edge=role in ("cdn","tunnel"),
+        email_hint=state.get("wizard",{}).get("email","") if automatic else "",dns_token=dns_token,automatic=automatic)
+    sui_tls_directory(CERTS)
+    gid=sui_tls_directory(location)
+    for path,blob in zip((cert,key),data):
+        atomic(path,blob,0o640)
+        os.chown(path,0,gid)
+    verify_sui_tls_access(cert,key)
+    entry["certificate_source"]=source
+    save(state)
+    return cert,key,source
+
+
+def readiness(entry,origin_port,*,leaf=None):
+    ctx=ssl.create_default_context()
+    with socket.create_connection(("127.0.0.1",origin_port),timeout=5) as raw:
+        with ctx.wrap_socket(raw,server_hostname=entry["host"]) as connection:
+            if leaf:
+                end="-----END CERTIFICATE-----"
+                expected=ssl.PEM_cert_to_DER_cert(leaf.read_text().split(end,1)[0]+end)
+                if connection.getpeercert(binary_form=True)!=expected:
+                    raise Stop("HTTPS 后台尚未提供更新后的证书。")
+
+
+def batch(modes=None,role="direct",panel=None,*,show=True,upgrade_ip=False,automatic=False,dns_token="",backup=None):
+    require_root()
+    state=current()
+    verify_ipv6_plan(state)
+    if state.get("phase")=="安装准备" or not active("s-ui.service") or not active("viazen-guard.service"):
+        raise Stop("面板或保护服务未就绪。请先检查实际状态。")
+    if state.get("staged"):
+        raise Stop("上次写入仍处于隔离状态。请核对面板和备份后运行维护菜单的中断恢复。")
+    firewall_conflict()
+    entry=ingress(state,role)
+    if entry is None:
+        raise Stop("该入口尚未配置。")
+    protect_domain(entry["host"])
+    protect_domain(sub_host(state))
+    sub_nets=None
+    sub_edges=None
+    if state.get("subscription_front")=="cdn":
+        if state.get("public"):
+            sub_nets=state["subscription_nets"]
+        else:
+            sub_nets,sub_edges=check_subscription_edge(sub_host(state),state["address"],state["zone"],state["sub_port"],dns_token)
+    elif not ip_identity(sub_host(state)):
+        verify_direct_dns(sub_host(state),selected_addresses(state),wait=automatic)
+    nets={}
+    if role=="direct":
+        if entry["host"]!=sub_host(state) and not ip_identity(entry["host"]):
+            verify_direct_dns(entry["host"],selected_addresses(state),wait=automatic)
+    elif role=="domain":
+        if not state.get("public"):
+            raise Stop("请先使原订阅就绪；当前迁移保留其独立证书和端口。")
+        verify_direct_dns(entry["host"],selected_addresses(state))
+    else:
+        if not state.get("public"):
+            raise Stop("请先完成直连订阅，再启用可选入口。")
+        if role=="cdn" and (entry["port"] not in CDN_PORTS or not automatic and not confirm("已为该域名确认 Full (strict)、WebSocket 与服务条款")):
+            raise Stop("CDN 回源要求未确认。")
+        nets=cloud_nets()
+        if role=="cdn":
+            if not state.get("zone"):
+                raise Stop("CDN 验证需要授权的 Cloudflare 区域。")
+            dns_token=dns_token or cloudflare_token(state["zone"])
+            dns_api_plan(state["zone"],dns_plan(state,[role]),dns_token,write=False)
+            require_cloudflare_edge_settings(state["zone"],dns_token,hostname=entry["host"],websockets=True)
+        verify_edge_dns(entry["host"],nets)
+        if role=="tunnel":
+            token=dns_token or cloudflare_token(state.get("zone",""))
+            if not state.get("zone") or not re.fullmatch(r"[A-Za-z0-9_-]{25,120}",token):
+                raise Stop("命名 Tunnel 须核对官方 DNS 记录。")
+            dns_api_plan(state["zone"],dns_plan(state,[role]),token,write=False)
+            check_connector(entry)
+    panel=panel or Panel(state)
+    ip_mode=role=="direct" and bool(ip_identity(entry["host"]))
+    modes=(modes if modes is not None else mode_selection(ip_mode)) if role=="direct" else [("ws",1)]
+    if ip_mode and any(code not in IP_CANDIDATES for code,_ in modes):
+        raise Stop("请求的节点超出 IP 模式兼容范围。")
+    planned=plan_nodes(state,panel,modes,role,automatic=automatic)
+    if not planned and not (ip_mode and not state.get("public") and state["plan"]):
+        print("所选节点均已存在。原面板配置保持不变。")
+        return
+    reality_target=""
+    if wants_reality((mode,1) for mode,_,_ in planned):
+        templates=[i for i in panel.rows("tls") if i["name"]=="ViaZen "+state["label"]+" Reality"]
+        previous=templates[0].get("server",{}).get("reality",{}).get("handshake",{}).get("server") if len(templates)==1 else None
+        chosen=previous or (state.get("wizard",{}).get("reality_target") if automatic else None)
+        if chosen:
+            try:
+                validate_reality_target(chosen,state)
+                reality_target=chosen
+            except Stop as exc:
+                print(exc)
+        elif not automatic or not state.get("wizard",{}).get("smart"):
+            reality_target=choose_reality_target(state,allow_pending=True)
+        if not reality_target:
+            print("[待处理] REALITY 需要获授权且通过检查的目标。")
+            planned=[node for node in planned if node[0] not in ("reality","reality-grpc")]
+            if not planned:
+                return
+    print("计划",entry["host"],ENTRY_NAMES[role],"· 使用原 S-UI 管理 · 备份后逐条新增")
+    for mode,tag,selected_port in planned:
+        print_protocol(mode,role=role,prefix=tag+" ",detail=f" {NAMES[mode][2].upper()} {selected_port}")
+    print("本轮只开放通过本机检查的新端口。若有云安全组或 NAT，仍需按清单在其后台设置。")
+    bandwidth=hy2_bandwidth() if not automatic and role=="direct" and any(mode=="hy2" for mode,_,_ in planned) else None
+    if not automatic and not confirm("授权上述节点创建和独立防火墙开放"):
+        raise Stop("已取消批量新增。")
+    (backup or official_backup)()
+    certificate_ready=True
+    if state.get("ip_light") and not upgrade_ip and not state.get("certificate_source"):
+        if not ip_mode or any(key not in IP_LIGHT for key,_,_ in planned):
+            raise Stop("轻量模式仅启用 Reality 和 SS2022。请从向导 01 升级。")
+        certificate_ready=False
+        cert=key=None
+    elif not state.get("certificate_source"):
+        try:
+            cert,key=certificate(state,dns_token) if dns_token else certificate(state)
+            save(state)
+        except (Stop,OSError) as error:
+            print("可信证书未完成：",str(error) if isinstance(error,Stop) else "本机文件或网络不可用。")
+            if ip_mode and state.get("wizard",{}).get("smart") and not upgrade_ip and planned and all(
+                mode in IP_LIGHT for mode,_,_ in planned
+            ):
+                certificate_ready=False
+                cert=key=None
+                print("先部署所选免证书节点，HTTPS 与其他节点保留待续接。")
+            else:
+                raise PrerequisitePending("共享证书尚未可用，剩余已选协议保留。处理证书后可从菜单 01 继续。") from None
+    else:
+        cert,key=CERTS/"fullchain.pem",CERTS/"privkey.pem"
+        base_tls(state,cert,key)
+    if certificate_ready:
+        verify_sui_tls_access(cert,key)
+        settings(panel,state,cert,key)
+        bind_certificate(state["certificate_source"],cert,key,"s-ui.service",sub_host(state),state["sub_port"],"subscription")
+    client_id=native_client(panel,state,(key for key,_,_ in planned))
+    if any(mode=="tls-vision" for mode,_,_ in planned):
+        selected=panel.call(f"clients?id={client_id}")["clients"]
+        if len(selected)!=1 or (selected[0].get("config",{}).get("vless") or {}).get("flow")!="xtls-rprx-vision":
+            raise Stop("VLESS TLS + Vision 需要用户已设置 Vision 流控。现有用户未改动，请在官方面板确认后续接。")
+    node_cert,node_key,edge_source=(cert,key,"import") if role=="direct" else edge_certificate(state,role,automatic=automatic,dns_token=dns_token)
+    cert_id=tls_profile(panel,state,node_cert,node_key,role=role)[0] if certificate_ready else 0
+    reality_id=tls_profile(panel,state,cert,key,reality_target)[0] if reality_target else 0
+    state["staged"]=[p for _,_,p in planned]
+    state["pending"]={tag:p for _,tag,p in planned}
+    save(state)
+    refresh_guard(state)
+    created={}
+    checked=[]
+    before={i["tag"] for i in panel.rows("inbounds")}
+    try:
+        if before.intersection(state["pending"]):
+            raise Stop("检测到面板并发更改，已停止。")
+        for mode,tag,p in planned:
+            print("正在通过官方 API 创建",tag,flush=True)
+            doc=inbound_data(state,mode,tag,p,cert_id,reality_id,role,bandwidth=bandwidth)
+            try:
+                panel.put("inbounds","new",doc,client_id)
+            except Stop as error:
+                raise Stop(f"{tag}：{error} 本次批次停止，原有入站继续保留。") from None
+            candidates=[i for i in panel.rows("inbounds") if i["tag"]==tag]
+            if len(candidates)!=1:
+                raise Stop("未能唯一回读新入站。")
+            created[tag]=candidates[0]["id"]
+            reread=panel.inbound(created[tag])
+            if any(reread.get(k)!=v for k,v in doc.items()):
+                raise Stop("新入站与部署计划不符。")
+            checked.append(reread)
+            print(tag,"入站已创建并回读；监听及客户端连接待验证。",flush=True)
+        clients=[i for i in panel.rows("clients") if i["id"]==client_id]
+        if len(clients)!=1 or not set(created.values()).issubset(clients[0]["inbounds"]):
+            raise Stop("未确认所有新入站均关联到现有订阅。")
+        check_listeners(state,planned,role)
+        if planned:
+            print("本批入站均已监听；正在核对 TLS／官方订阅参数。",flush=True)
+        if role!="direct":
+            readiness(entry,planned[0][2])
+        links=verify_subscriptions(state,panel,client_id,checked) if certificate_ready else 0
+        ready={**state,"public":certificate_ready,"staged":[],"pending":{},"phase":"就绪" if certificate_ready else "IP 节点就绪，HTTPS 待证书"}
+        if certificate_ready:
+            ready.pop("ip_light",None)
+        elif ip_mode:
+            ready["ip_light"]=True
+        if sub_nets:
+            ready["subscription_nets"]=sub_nets
+        ready["plan"]={**state["plan"],**state["pending"]}
+        ready["access"]={**state.get("access",{}),**{tag:{"port":p,"role":role,"transport":NAMES[mode][2],**(nets if role=="cdn" else {})} for mode,tag,p in planned}}
+        sync_xray=bool(state.get("xray_client") and (state.get("xray_sync_pending") or
+                      any(NAMES[mode][1] in ("vless","trojan") for mode,_,_ in planned)))
+        if sync_xray:
+            ready.pop("xray_verified",None)
+            ready["xray_sync_pending"]=True
+        if role!="direct":
+            bind_certificate(edge_source,node_cert,node_key,"s-ui.service",entry["host"],planned[0][2])
+        refresh_guard(ready)
+        if sub_edges:
+            try:
+                check_public_subscription(subscription(ready,ready["client_name"],external=True),sub_edges)
+            except Stop:
+                refresh_guard(state)
+                raise
+        save(ready)
+    except (Stop,OSError,ValueError,KeyboardInterrupt):
+        refresh_guard(state)
+        print("批量新增未完成。新增端口继续隔离，尝试撤销已回读确认的本次入站。")
+        for tag,identifier in reversed(list(created.items())):
+            try:
+                found=panel.inbound(identifier)
+                if found["tag"]==tag and found["listen_port"]==state["pending"][tag] and tag not in before:
+                    panel.put("inbounds","del",tag)
+            except Stop:
+                print("需在官方面板核对",tag)
+        still=[item for item in panel.rows("inbounds") if item["tag"] in state["pending"] or item.get("listen_port") in state["staged"]]
+        if not still:
+            state.update(pending={},staged=[])
+            refresh_guard(state)
+            save(state)
+        else:
+            print("现有入站仍由原面板管理。请用「中断恢复」核对本次新增对象。")
+        raise
+    print("本批新增",len(created),"个入站，已通过本机监听检查。")
+    if sync_xray:
+        try:
+            count,_=xray_subscription(ready,panel,existing_only=True)
+            print(f"已同步原 v2rayNG/v2rayN 订阅，核对 {count} 个入站。原地址及认证保留。")
+        except (Stop,OSError,ValueError,KeyError):
+            print("节点已完成；原兼容订阅同步待处理。请到 03 → 7 → 2 同步，同一节点无需重建。")
+    for mode,tag,_ in planned:
+        print_protocol(mode,role=role,prefix=tag+" ")
+    if certificate_ready:
+        print("本批入站已核对官方客户端参数；全量 HTTPS 订阅返回",links,"条分享 URI。")
+        if any(code=="naive" for code,_,_ in planned):
+            print("同一 Naive 入站可返回两种分享格式，URI 条数与入站数分别统计。")
+    print("请核对云安全组。客户端导入、真实连接与测速均待实测。")
+    if not certificate_ready:
+        print("仅完成不依赖 IP 证书的节点部署。HTTPS 订阅没有开放。完成证书后可从向导继续。")
+    elif show:
+        show_links(ready)
+
+
+def display_share(label,value,*,qr=False,qr_unavailable=""):
+    print(label)
+    print(value)
+    if qr:
+        encoder=shutil.which("qrencode")
+        if qr_unavailable:
+            print(qr_unavailable)
+        elif not encoder:
+            print("本机未安装 qrencode。可从 S-UI 对应用户的分享页复制，或复制上方完整文本。")
+        elif len(value.encode())>1100:
+            print("本机终端二维码内容过长，请复制上方完整文本。")
+        else:
+            try:
+                result=subprocess.run([encoder,"-t","ANSIUTF8","-m","4"],input=value.encode(),stderr=subprocess.DEVNULL,timeout=10)
+            except subprocess.TimeoutExpired:
+                print("本机二维码编码超时，请复制上方完整文本。")
+                return
+            except OSError:
+                print("无法启动本机二维码编码器，请复制上方完整文本。")
+                return
+            if result.returncode!=0:
+                print("二维码生成失败，请复制上方完整文本。")
+
+
+def decode_node_base64(value):
+    return base64.b64decode(value+b"="*(-len(value)%4),altchars=b"-_",validate=True)
+
+
+def subscription_lines(data,*,allow_empty_lines=False):
+    try:
+        decoded=decode_node_base64(b"".join(data.split())) if b"://" not in data else data
+        lines=decoded.decode("utf-8").strip().splitlines()
+    except (ValueError,UnicodeError):
+        raise Stop("订阅响应不能解码为 Base64 或明文 URI。请在 S-UI 核对订阅设置。") from None
+    if allow_empty_lines:
+        lines=[line for line in lines if line]
+    if not lines or any(not re.fullmatch(r"[a-z][a-z0-9+.-]*://[^\s\x00-\x1f\x7f]+",line) for line in lines):
+        raise Stop("订阅正文含空内容或非 URI 行。请核对返回正文、授权和订阅用户。")
+    return lines
+
+
+URI_TYPES={"vless":"vless","vmess":"vmess","ss":"shadowsocks","trojan":"trojan","hy2":"hysteria2",
+           "hysteria2":"hysteria2","tuic":"tuic","anytls":"anytls","http2":"naive",
+           "naive+https":"naive","socks":"socks"}
+
+
+def node_endpoint(address,p):
+    if not isinstance(address,str) or not address or type(p) not in (str,int) or not 1<=int(p)<=65535:
+        raise ValueError
+    try:
+        canonical=str(ipaddress.ip_address(address))
+    except ValueError:
+        if not HOST_RE.fullmatch(address.lower().rstrip(".")):
+            raise ValueError from None
+        canonical=address.lower().rstrip(".")
+    return canonical,int(p)
+
+
+def reality_parameters(public,short):
+    return (isinstance(public,str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{43}",public))
+            and isinstance(short,str) and bool(re.fullmatch(r"(?:[0-9a-fA-F]{2}){0,8}",short)))
+
+
+def parse_node_uri(line):
+    entry=urllib.parse.urlsplit(line)
+    if entry.scheme not in URI_TYPES:
+        return None
+    encoded=line.split("://",1)[1].split("#",1)[0].split("?",1)[0]
+    if entry.scheme=="vmess":
+        doc=json.loads(decode_node_base64(encoded.encode("ascii")))
+        address,p=node_endpoint(doc["add"],doc["port"])
+        return "vmess",address,p,{"uuid":str(uuid.UUID(doc["id"]))},{}
+    if entry.scheme=="ss" and "@" not in entry.netloc:
+        legacy=decode_node_base64(encoded.encode("ascii")).decode()
+        user,sep,endpoint_text=legacy.rpartition("@")
+        if not sep:
+            raise ValueError
+        entry=urllib.parse.urlsplit("ss://"+urllib.parse.quote(user,safe="")+"@"+endpoint_text)
+    if entry.scheme=="http2" and "@" not in entry.netloc:
+        authority=decode_node_base64(encoded.encode("ascii")).decode()
+        entry=urllib.parse.urlsplit("http2://"+authority+"?"+entry.query)
+    address,p=node_endpoint(entry.hostname,entry.port)
+    info=urllib.parse.unquote(entry.username or "",errors="strict")
+    password=urllib.parse.unquote(entry.password or "",errors="strict")
+    query=urllib.parse.parse_qs(entry.query,keep_blank_values=True,max_num_fields=64)
+    if any(len(values)!=1 for values in query.values()):
+        raise ValueError
+    params={key:values[0] for key,values in query.items()}
+    kind=URI_TYPES[entry.scheme]
+    if kind in ("vless","tuic"):
+        auth={"uuid":str(uuid.UUID(info))}
+        if kind=="tuic":
+            auth["password"]=password
+        elif params.get("type","tcp") not in ("tcp","raw","ws","grpc","http","h2","httpupgrade","xhttp","splithttp","kcp","quic"):
+            raise ValueError
+        if params.get("security")=="reality" and (
+                not params.get("sni") or not params.get("fp") or
+                not reality_parameters(params.get("pbk"),params.get("sid"))):
+            raise ValueError
+    elif kind=="shadowsocks":
+        if entry.password is not None:
+            method,secret=info,password
+        else:
+            value=info if ":" in info else decode_node_base64(info.encode("ascii")).decode()
+            method,_,secret=value.partition(":")
+        auth={"method":method,"password":secret}
+        if method.startswith("2022-"):
+            size={"2022-blake3-aes-128-gcm":16,"2022-blake3-aes-256-gcm":32,
+                  "2022-blake3-chacha20-poly1305":32}[method]
+            if any(len(decode_node_base64(key.encode("ascii")))!=size for key in secret.split(":")):
+                raise ValueError
+    elif kind=="naive" or (kind=="socks" and entry.username is not None):
+        auth={"username":info,"password":password}
+    elif kind=="socks":
+        auth={}
+    else:
+        auth={"password":info if entry.password is None else info+":"+password}
+    if not all(auth.values()):
+        raise ValueError
+    return kind,address,p,auth,params
+
+
+def check_uri_body(data,*,allow_empty_lines=False):
+    lines=subscription_lines(data,allow_empty_lines=allow_empty_lines)
+    nodes=[]
+    unchecked=0
+    errors=[]
+    for index,line in enumerate(lines,1):
+        try:
+            node=parse_node_uri(line)
+        except (ValueError,TypeError,KeyError,AttributeError):
+            errors.append(str(index))
+        else:
+            if node is None:
+                unchecked+=1
+            else:
+                nodes.append(node)
+    if errors:
+        raise Stop("订阅正文格式通过，但以下行的节点参数缺失或无效："+ "、".join(errors[:12]))
+    if not nodes:
+        raise Stop("订阅没有可检查参数的节点，请在 S-UI 或 Sub-Store 核对兼容输出。")
+    return nodes,unchecked
+
+
+def subscription_targets(state):
+    targets=[("普通订阅",state["client_name"])]
+    if state.get("xray_verified") and state.get("xray_client"):
+        targets.append(("VLESS/Trojan 兼容订阅",state["xray_client"]))
+    return targets
+
+
+def check_subscription_delivery(state,targets):
+    passed=[]
+    print("使用 v2rayNG 2.3.11 的默认请求标识，在本机回环执行只读检查。")
+    for label,name in targets:
+        headers={}
+        try:
+            data=subscription(state,name,user_agent="v2rayNG/2.3.11",headers=headers)
+        except ssl.SSLError:
+            print(label,"下载未通过，TLS 握手或证书验证失败。")
+            continue
+        except (OSError,http.client.HTTPException):
+            print(label,"下载未通过，本机订阅端口或 HTTP 响应异常。")
+            continue
+        except Stop as error:
+            print(label,"下载或响应校验未通过。",str(error))
+            continue
+        print(label,"下载通过，本机证书验证及 HTTP 200。")
+        if headers:
+            print("响应元数据：", "、".join(field+(" 有" if present else " 无") for field,present in headers.items()))
+        try:
+            nodes,unchecked=check_uri_body(data)
+            if name!=state["client_name"] and (unchecked or any(node[0] not in ("vless","trojan") for node in nodes)):
+                raise Stop("正文超出兼容订阅的 VLESS/Trojan 范围，请核对受管用户的入站关联。")
+        except Stop as error:
+            print(label,"正文检查未通过。",str(error))
+            continue
+        print(label,f"正文检查通过，{len(nodes)} 条 URI 基本参数通过，{unchecked} 条类型未检查。")
+        passed.append((label,name))
+    print("手机端下载、导入与刷新、业务连接、延迟测试均需在客户端分别验证。")
+    return passed
+
+
+def check_copied_subscription(state,targets):
+    supplied=getpass.getpass("粘贴客户端填写的单行订阅地址（隐藏输入，空白返回）：")
+    if not supplied:
+        return
+    if len(supplied)>4096 or not re.fullmatch(r"[!-~]+",supplied):
+        print("输入含空白、非 ASCII 字符或过长，请从官方用户分享页复制完整单行地址。")
+        return
+    try:
+        candidate=urllib.parse.urlsplit(supplied)
+    except ValueError:
+        print("输入无法识别为 HTTPS 地址。")
+        return
+    if candidate.scheme!="https" or not candidate.netloc or candidate.username is not None:
+        print("请填写完整的 HTTPS 订阅地址。")
+        return
+    expected=[(label,subscription(state,name,external=True)) for label,name in targets]
+    for label,address in expected:
+        if supplied==address:
+            print(label,"与当前发放地址逐字符一致。仅核对地址，未发起网络请求。")
+            return
+    target=urllib.parse.urlsplit(expected[0][1])
+    prefix,_,identifier=candidate.path.rpartition("/")
+    expected_prefix,_,_=target.path.rpartition("/")
+    differences=[]
+    if candidate.netloc!=target.netloc:
+        differences.append("主机或端口")
+    if prefix!=expected_prefix:
+        differences.append("订阅路径")
+    if identifier not in {urllib.parse.urlsplit(address).path.rsplit("/",1)[-1] for _,address in expected}:
+        differences.append("用户标识")
+    if candidate.query or candidate.fragment:
+        differences.append("格式参数或片段")
+    print("与当前发放地址不一致。核对","、".join(differences) or "地址原文", "。未显示输入，也未发起网络请求。",sep="")
+
+
+def xray_subscription(state,panel,*,existing_only=False):
+    if not state.get("public") or state.get("pending") or state.get("staged"):
+        raise Stop("请先完成原生 HTTPS 订阅及待恢复的部署。")
+    users=panel.rows("clients")
+    source=[row for row in users if row.get("name")==state["client_name"] and row.get("enable")]
+    if len(source)!=1:
+        raise Stop("未找到唯一启用的全量订阅用户。")
+    associated=set(source[0]["inbounds"])
+    chosen=[row for row in panel.rows("inbounds") if row.get("enable") and row["id"] in associated
+            and row.get("tag") in state["plan"] and row.get("type") in ("vless","trojan")]
+    if not chosen and not state.get("xray_client"):
+        raise Stop("没有可提供给 Xray 客户端的受管 VLESS 或 Trojan 节点。")
+    ids=sorted(row["id"] for row in chosen)
+    name=state.get("xray_client","")
+    if not name:
+        name=secrets.token_urlsafe(30)
+        state["xray_client"]=name
+        state["xray_create_pending"]=True
+        save(state)
+    elif not re.fullmatch(r"[A-Za-z0-9_-]{40}",name) or name==state["client_name"]:
+        raise Stop("兼容订阅的受管标识无效。")
+    managed=[row for row in users if row.get("name")==name]
+    legacy_remark=f"ViaZen {state['label']} Xray"
+    remark=f"ViaZen {state['label'].upper()} Xray" if state.get("node_naming") else legacy_remark
+    if managed:
+        if len(managed)!=1 or not managed[0].get("enable") or managed[0].get("remark") not in (remark,legacy_remark):
+            raise Stop("兼容订阅用户已停用或已不符合受管标识。请先核对官方面板。")
+        if sorted(managed[0].get("inbounds") or [])!=ids:
+            info=panel.call(f"clients?id={managed[0]['id']}")["clients"]
+            if len(info)!=1 or info[0].get("name")!=name or info[0].get("remark")!=managed[0].get("remark"):
+                raise Stop("无法唯一回读兼容订阅用户，已保留原有关联。")
+            panel.put("clients","edit",dict(info[0],inbounds=ids))
+    else:
+        if existing_only or not ids:
+            raise Stop("未找到既有兼容用户。未新建身份，请先在面板核对原用户。")
+        config={"vless":{"name":name,"uuid":str(uuid.uuid4()),"flow":"xtls-rprx-vision"},
+                "trojan":{"name":name,"password":secrets.token_urlsafe(28)}}
+        panel.put("clients","new",{"name":name,"enable":True,"inbounds":ids,"links":[],
+                                   "config":config,"remark":remark})
+    matched=[row for row in panel.rows("clients") if row.get("name")==name and row.get("enable")]
+    if len(matched)!=1 or sorted(matched[0].get("inbounds") or [])!=ids:
+        raise Stop("兼容订阅的官方入站关联回读未通过。")
+    if not ids:
+        state.pop("xray_verified",None)
+        state.pop("xray_sync_pending",None)
+        state.pop("xray_create_pending",None)
+        save(state)
+        return 0,None
+    view={**state,"client_name":name}
+    verify_subscriptions(view,panel,matched[0]["id"],[panel.inbound(i) for i in ids])
+    body=subscription(view,name)
+    nodes,unchecked=check_uri_body(body)
+    if unchecked or any(node[0] not in ("vless","trojan") for node in nodes):
+        raise Stop("Xray 兼容订阅包含不在计划中的协议。")
+    if not state.get("xray_verified") or state.get("xray_sync_pending") or state.get("xray_create_pending"):
+        state["xray_verified"]=True
+        state.pop("xray_sync_pending",None)
+        state.pop("xray_create_pending",None)
+        save(state)
+    return len(chosen),subscription(view,name,external=True)
+
+
+def xray_menu(state):
+    action=menu_choice("1 查看原兼容订阅／二维码；2 创建或同步兼容订阅；0 返回",range(3),1)
+    if action=="0":
+        return
+    if action=="1":
+        if not state.get("xray_client"):
+            raise Stop("没有已建立的兼容订阅，可选择 2 创建。")
+        if not state.get("xray_verified"):
+            print("原地址保持，当前关联有待核对；可选择 2 同步。")
+        if confirm("在当前可信终端显示原兼容订阅地址"):
+            display_share("v2rayNG/v2rayN HTTPS 订阅",subscription(state,state["xray_client"],external=True),
+                          qr=confirm("生成此地址的二维码"))
+        return
+    if not confirm("创建或同步独立兼容用户，仅关联受管 VLESS 和 Trojan，保留原订阅及认证"):
+        return
+    with shell_lock("兼容订阅同步"):
+        state=current()
+        existing_only=bool(state.get("xray_client") and not state.get("xray_create_pending"))
+        count,url=xray_subscription(state,Panel(state,use_initial=True),existing_only=existing_only)
+    print(f"官方兼容订阅已核对 {count} 个入站；实际导入与业务连接请在客户端验证。")
+    if url and confirm("在当前可信终端显示兼容订阅地址"):
+        display_share("v2rayNG/v2rayN HTTPS 订阅",url,qr=confirm("生成此地址的二维码"))
+
+
+def show_links(state,*,select=False):
+    qr=False
+    selected=""
+    if select:
+        selected=menu_choice("1 通用/Shadowrocket；2 Mihomo；3 sing-box；4 Happ；5 单节点；6 订阅下载与正文检查；7 v2rayNG/v2rayN 专用订阅；8 核对客户端填写的订阅地址；9 第二域名订阅；0 返回",range(10),1)
+        if selected=="0":
+            return
+        if selected=="7":
+            xray_menu(state)
+            return
+        if selected not in ("6","8"):
+            qr=confirm("同时在本机终端生成二维码")
+    if selected=="5" or selected not in ("6","8") and state.get("ip_light") and not state.get("public"):
+        if not confirm("从官方面板读取单节点 URI 并在当前可信终端显示"):
+            return
+        panel=Panel(state,use_initial=True)
+        users=[u for u in panel.rows("clients") if u.get("enable") and u["name"]==state.get("client_name")]
+        if len(users)!=1:
+            raise Stop("未能确认当前订阅用户。")
+        tags={i["tag"] for i in panel.rows("inbounds") if i.get("enable") and i["id"] in users[0]["inbounds"]}
+        full=panel.call(f"clients?id={int(users[0]['id'])}")["clients"]
+        if len(full)!=1 or full[0]["id"]!=users[0]["id"]:
+            raise Stop("官方面板未返回匹配的用户。")
+        shown=0
+        for link in full[0].get("links",[]):
+            if link.get("type")!="local" or link.get("remark") not in tags:
+                continue
+            uri=link.get("uri","")
+            if not re.fullmatch(r"(?:ss|vless|trojan|tuic|hy2|hysteria2|anytls|http2|naive\+https)://[^\s\x00-\x1f\x7f]+",uri):
+                continue
+            if not state.get("public"):
+                addr=urllib.parse.urlsplit(uri)
+                if addr.hostname!=state["address"] or addr.port!=state["plan"].get(link["remark"]):
+                    continue
+            display_share(link["remark"],uri,qr=qr)
+            shown+=1
+        if not shown:
+            raise Stop("未读到与轻量入口匹配的官方 URI，请在 S-UI 客户端详情查看。")
+        return
+    if not state.get("public") or not state.get("client_name"):
+        raise Stop("尚无已完成本机验证的远程订阅。")
+    if selected=="9":
+        alias=state.get("subscription_alias")
+        if not alias or not active("viazen-subscription-alias.service"):
+            raise Stop("第二域名订阅尚未就绪。请从菜单 07 → 4 检查。")
+        if confirm("在当前 SSH 终端显示第二域名私密订阅"):
+            for label,name in subscription_targets(state):
+                display_share(label,alias_subscription(state,alias,name),qr=qr)
+        return
+    if selected=="8":
+        check_copied_subscription(state,subscription_targets(state))
+        return
+    if selected=="6":
+        targets=subscription_targets(state)
+        passed=check_subscription_delivery(state,targets)
+        if len(targets)==1:
+            print("当前无已验证的独立兼容订阅。如需生成，可选 7。")
+        if passed and confirm("在当前 SSH 终端显示已通过本机检查的私密订阅地址"):
+            qr=confirm("同时在本机终端生成二维码")
+            for label,name in passed:
+                display_share(label,subscription(state,name,external=True),qr=qr)
+        return
+    if not confirm("在当前 SSH 终端显示含秘密标识的订阅地址"):
+        return
+    name=state["client_name"]
+    formats=(("智能识别 / 通用 URI Base64",None),("Mihomo / Clash Meta 完整配置","clash"),("sing-box JSON","json"),("Happ","happ"))
+    for label,mode in (formats[int(selected)-1:int(selected)] if selected else formats):
+        display_share(label,subscription(state,name,mode,external=True),qr=qr)
+    if selected=="2":
+        print("旧版 Clash 内核若报告不支持 hysteria2 等类型，请用 Mihomo 内核打开此完整配置。")
+    if not selected and state.get("xray_verified") and state.get("xray_client"):
+        display_share("v2rayNG/v2rayN HTTPS 订阅",subscription(state,state["xray_client"],external=True),qr=qr)
+    print("分享二维码及单节点 URI 请通过 S-UI 面板的对应客户端查看。")
+
+
+def recover(state):
+    if not state.get("pending"):
+        raise Stop("未发现隔离中的批量新增。")
+    panel=Panel(state)
+    pending=state["pending"]
+    still=[i["tag"] for i in panel.rows("inbounds") if i.get("tag") in pending or i.get("listen_port") in pending.values()]
+    if still:
+        print("仍有面板入站占用隔离端口：", "、".join(still))
+        raise Stop("请在面板核对该批次来源。ViaZen 不自动删除不确定的节点。")
+    if not confirm("确认清除上次新增的空端口隔离记录"):
+        return
+    clean={**state,"pending":{},"staged":[]}
+    refresh_guard(clean)
+    save(clean)
+    print("已清理中断记录。")
+
+
+def listeners():
+    inventory={}
+    for row in output(["ss","-H","-lntup"]).splitlines():
+        fields=row.split(None,6)
+        if len(fields)<5:
+            continue
+        kind=fields[0]
+        match=re.search(r":(\d+)$",fields[4])
+        if kind in ("tcp","udp") and match:
+            key=(kind,int(match[1]))
+            inventory.setdefault(key,[]).append((fields[4],fields[6] if len(fields)>6 else "未知进程"))
+    return inventory
+
+
+def firewall_protected(state,snapshot):
+    deny={22,80,state["panel_port"],state["sub_port"]}
+    deny.update(port for (_,port),items in snapshot.items() if any(re.search(r'"(?:sshd|sshd-session)"',detail) for _,detail in items))
+    deny.update(state.get("strict_firewall",{}).get("ssh",[]))
+    deny.update(entry["port"] for entry in state.get("ingress",{}).values())
+    for name in ("remote_panel","store_admin","subscription_alias"):
+        if state.get(name):
+            deny.add(state[name]["port"])
+    if SUBSTATE.is_file():
+        sub=json.loads(SUBSTATE.read_text())
+        for record in (sub,sub.get("publication",{}),sub.get("bridge",{})):
+            if record.get("port"):
+                deny.add(record["port"])
+    return deny
+
+
+def port_owners(rules,snapshot):
+    owners={}
+    for proto,policy in rules.items():
+        for p in policy["allowed"]:
+            sockets=snapshot.get((proto,p),[])
+            pairs=[(address,sorted(set(re.findall(r'"([^"]+)",pid=',detail)))) for address,detail in sockets]
+            if not pairs or any(not names for _,names in pairs):
+                raise Stop(f"无法确认 {proto.upper()} {p} 的监听进程，端口规则未更改。")
+            owners[f"{proto}:{p}"]=[list(pair) for pair in sorted(pairs)]
+    return owners
+
+
+def node_transports(inbound):
+    kind=inbound["type"]
+    if kind in ("hysteria","hysteria2","tuic"):
+        return ("udp",)
+    if kind in ("shadowsocks","naive"):
+        network=inbound.get("network","")
+        if network in ("tcp","udp"):
+            return (network,)
+        return ("tcp","udp")
+    if kind in ("vless","vmess","trojan","anytls","http","shadowtls"):
+        return ("tcp",)
+    raise Stop(f"不自动管理未知的 S-UI 协议 {kind}。")
+
+
+def port_policy(state, proto):
+    policy=state.setdefault("port_rules",{}).setdefault(proto,{"allowed":[],"closed":[]})
+    return policy
+
+
+def apply_port_change(before,after):
+    try:
+        refresh_guard(after)
+        save(after)
+    except (Stop,OSError):
+        refresh_guard(before)
+        raise
+
+
+def port_sync(state):
+    if state.get("staged") or not (state.get("public") or state.get("ip_light") and state.get("plan")):
+        raise Stop("先恢复或完成正在隔离的部署。")
+    firewall_conflict()
+    panel=Panel(state)
+    snapshot=listeners()
+    for entry in state.get("access",{}).values():
+        if entry["role"]=="cdn" and not entry.get("net4"):
+            raise Stop("存在未经核验的 CDN 来源规则。")
+    old=state.get("access",{})
+    updated={}
+    detected={}
+    reserved=firewall_protected(state,snapshot)
+    rows=panel.rows("inbounds")
+    for item in rows:
+        if not item.get("enable"):
+            continue
+        entry=panel.inbound(item["id"])
+        p=entry.get("listen_port")
+        if not isinstance(p,int) or not 1024<=p<=65535:
+            raise Stop("S-UI 存在未知或特权端口，请先调整。")
+        tag=entry["tag"]
+        prior=old.get(tag)
+        role=prior["role"] if prior else "direct"
+        if role in ("cdn","tunnel","domain"):
+            if p!=prior["port"]:
+                raise Stop("Cloudflare 或独立域名入口变更须通过入口菜单核对，防止回源失去保护。")
+        elif p in reserved:
+            raise Stop("入站与 SSH、ACME 或其他专用服务端口冲突。")
+        exact=node_transports(entry)
+        selected={}
+        for proto in exact:
+            key=(proto,p)
+            sockets=snapshot.get(key,[])
+            if not sockets or not any('"sui"' in details or '"sing-box"' in details for _,details in sockets):
+                raise Stop(f"未确认 {tag} 的实际进程监听 {proto.upper()} {p}。")
+            if any('"sui"' not in details and '"sing-box"' not in details for _,details in sockets):
+                raise Stop(f"{proto.upper()} {p} 同时有其他进程使用。")
+            if key in detected:
+                raise Stop(f"{proto.upper()} {p} 由多个入站共享，无法安全同步。")
+            detected[key]=tag
+            selected[proto]=sockets
+        published=any(not addr.startswith(("127.","[::1]")) for items in selected.values() for addr,_ in items)
+        if not published and role!="tunnel":
+            print("保持回环入站",tag,p)
+            continue
+        transport=exact[0] if len(exact)==1 else "both"
+        updated[tag]={**(prior or {}),"role":role,"port":p,"transport":transport}
+        print(tag,entry["type"],"/".join(exact),p,ENTRY_NAMES.get(role,role))
+    result=json.loads(json.dumps(state))
+    retired={(proto,row["port"]) for row in old.values() if row["role"]=="direct"
+             for proto in ("tcp","udp") if row["transport"] in (proto,"both")}
+    retired-=set(detected)
+    for proto,p in sorted(retired):
+        if p in reserved or (proto,p) in snapshot:
+            raise Stop(f"旧端口 {proto.upper()} {p} 仍由服务监听或已改作专用端口，保留原防火墙规则。")
+        policy=port_policy(result,proto)
+        policy["closed"]=sorted(set(policy["closed"])|{p})
+    result["access"]=updated
+    result["plan"]={tag:row["port"] for tag,row in updated.items()}
+    print("无人使用的退出端口",sorted(retired))
+    if not confirm("按以上 S-UI 实际配置同步 ViaZen 规则，手工禁用规则继续有效"):
+        return
+    if snapshot!=listeners():
+        raise Stop("监听状态发生变化，请重新核对后同步。")
+    if rows!=panel.rows("inbounds"):
+        raise Stop("S-UI 在确认期间发生变化，请重试。")
+    apply_port_change(state,result)
+    print("已同步项目规则并持久化，仍须核对云安全组及公网连接。")
+
+
+def port_manual(state):
+    if state.get("staged"):
+        raise Stop("请先处理隔离批次。")
+    firewall_conflict()
+    choice=ask("1 开放指定监听；2 关闭指定项目端口",1)
+    proto=ask("TCP 或 UDP","tcp").lower()
+    text=ask("用逗号分隔的准确端口")
+    try:
+        values={int(x) for x in text.split(",") if x.isascii() and x.isdecimal()}
+    except ValueError:
+        values=set()
+    if choice not in ("1","2") or proto not in ("tcp","udp") or not 1<=len(values)<=16 or len(values)!=len(text.split(",")) or not all(1<=p<=65535 for p in values):
+        raise Stop("请提供最多 16 个独立准确端口。")
+    snap=listeners()
+    if values.intersection(firewall_protected(state,snap)):
+        raise Stop("涉及 SSH、ACME、管理或受特殊保护的端口，请通过相应专用菜单维护。")
+    new=json.loads(json.dumps(state))
+    policy=port_policy(new,proto)
+    known=set(policy["allowed"]) | set(policy["closed"]) | {
+        rec["port"] for rec in state.get("access",{}).values() if rec["role"]=="direct" and rec["transport"] in (proto,"both")}
+    if choice=="1":
+        if any((proto,p) not in snap for p in values):
+            raise Stop("只能开放可对应实际进程的 TCP 或 UDP 监听。")
+        policy["allowed"]=sorted(set(policy["allowed"])|values)
+        policy["closed"]=sorted(set(policy["closed"])-values)
+    else:
+        if not values.issubset(known):
+            raise Stop("只能关闭项目持有或先前明确授权的端口。")
+        for p in values:
+            sockets=snap.get((proto,p),[])
+            if any('"sui"' not in details and '"sing-box"' not in details for _,details in sockets):
+                raise Stop(f"{proto.upper()} {p} 仍有其他进程使用，已保留原规则。")
+        policy["allowed"]=sorted(set(policy["allowed"])-values)
+        policy["closed"]=sorted(set(policy["closed"])|values)
+    print(proto.upper(),sorted(values))
+    if confirm("确认修改以上项目防火墙规则"):
+        if snap!=listeners():
+            raise Stop("发现监听变化，已取消。")
+        apply_port_change(state,new)
+
+
+def port_center(state):
+    choice=ask("1 查询监听和规则；2 端口建议；3 开放或关闭；4 从 S-UI 同步；5 备份；6 恢复；7 SSH 状态；8 Fail2ban 防爆破；0 返回",0)
+    if choice=="8":
+        ssh_protection()
+        return
+    if choice=="1":
+        operation(["ss","-lnptu"],live=True)
+        operation(["nft","-a","list","ruleset"],live=True)
+        print("S-UI 管理、本机订阅",state["panel_port"],state["sub_port"],"ACME HTTP-01 为 TCP 80")
+        for role,item in state.get("ingress",{}).items():
+            print(ENTRY_NAMES[role],item["port"],item["listen"])
+        if SUBSTATE.is_file():
+            sub=json.loads(SUBSTATE.read_text())
+            print("Sub-Store 内部",sub["port"],"聚合 HTTPS",sub.get("publication",{}).get("port","未发布"))
+            print("Sub-Store HTTPS 管理 TCP",state.get("store_admin",{}).get("port","未启用"))
+        panel=Panel(state)
+        for row in panel.rows("inbounds"):
+            print(row["tag"],row["type"],row.get("listen_port"),"启用" if row.get("enable") else "停用")
+        occupied={p for _,p in listeners()}
+        print("项目记录中暂无监听的端口",sorted(set(state["plan"].values())-occupied))
+        print("以上为本机监听和实际规则。规则受来源、地址族及连接状态影响。云安全组和公网连通须另行核对。")
+    elif choice=="2":
+        blocked={p for spec in state.get("port_rules",{}).values() for p in spec["closed"]}
+        blocked |= used_ports() | set(state["plan"].values())
+        suggestions=[p for p in range(24401,24591) if p not in blocked][:8]
+        print("当前空闲候选",suggestions,"。真正写入时会再检查。")
+    elif choice=="3":
+        port_manual(state)
+    elif choice=="4":
+        port_sync(state)
+    elif choice=="5":
+        stamp=time.strftime("%Y%m%d-%H%M%S")+"-"+secrets.token_hex(2)
+        data={"plan":state["plan"],"access":state.get("access",{}),"port_rules":state.get("port_rules",{}),
+              "strict_firewall":state.get("strict_firewall")}
+        data["port_owners"]=port_owners(data["port_rules"],listeners())
+        payload=json.dumps(data,sort_keys=True).encode()
+        path=BASE/"port-backups"/(stamp+".json")
+        atomic(path,payload)
+        atomic(path.with_suffix(".sha256"),hashlib.sha256(payload).hexdigest()+"\n")
+        print("项目端口规则已备份",path)
+    elif choice=="6":
+        backups=sorted((BASE/"port-backups").glob("*.json"),reverse=True)[:10]
+        for i,p in enumerate(backups,1):
+            print(i,p.name)
+        pick=ask("选择备份编号")
+        if not pick.isascii() or not pick.isdigit() or not 1<=int(pick)<=len(backups):
+            raise Stop("备份编号无效。")
+        file=backups[int(pick)-1]
+        data=file.read_bytes()
+        if hashlib.sha256(data).hexdigest()!=file.with_suffix(".sha256").read_text().strip():
+            raise Stop("端口备份校验失败。")
+        stored=json.loads(data)
+        if (stored["plan"]!=state["plan"] or stored["access"]!=state.get("access",{}) or
+                stored["strict_firewall"]!=state.get("strict_firewall") or state.get("staged")):
+            raise Stop("入站、入口或 SSH 默认策略已发生变化，请先同步；不会回放旧端口。")
+        snap=listeners()
+        protected=firewall_protected(state,snap)
+        for proto,rule in stored["port_rules"].items():
+            if any((proto,p) not in snap for p in rule["allowed"]) or protected.intersection(rule["allowed"]+rule["closed"]):
+                raise Stop("备份端口当前用途已改变，未恢复。")
+        if port_owners(stored["port_rules"],snap)!=stored.get("port_owners",{}):
+            raise Stop("备份端口的监听进程或绑定地址已变化，未恢复。")
+        if confirm("恢复已校验的项目手工端口规则"):
+            if snap!=listeners():
+                raise Stop("发现监听变化，未恢复。")
+            apply_port_change(state,{**state,"port_rules":stored["port_rules"]})
+    elif choice=="7":
+        for line in output(["sshd","-T"]).splitlines():
+            if line.startswith(("port ","permitrootlogin ","passwordauthentication ","pubkeyauthentication ","maxauthtries ")):
+                print(line)
+        print("Fail2ban", "运行中" if active("fail2ban.service") else "未运行")
+        print("调整 SSH 登录前，先保留当前连接并用另一个会话测试新登录方式。")
+
+
+def ssh_protection(*,automatic=False):
+    mode="2" if automatic else ask("1 查看 SSH 封禁；2 启用保护；3 解除指定 IP 封禁；0 返回",1)
+    if mode=="0":
+        return
+    client=shutil.which("fail2ban-client")
+    if mode in ("1","3"):
+        if not client:
+            raise Stop("尚未安装 Fail2ban。")
+        operation([client,"status","sshd"],live=True)
+        if mode=="3":
+            address=str(ipaddress.ip_address(ask("要解除封禁的 IP")))
+            if confirm("仅解除 sshd 对 "+address+" 的封禁"):
+                operation([client,"set","sshd","unbanip",address])
+        return
+    if mode!="2":
+        raise Stop("未知操作。")
+    if client and operation([client,"status","sshd"],check=False).returncode==0:
+        print("正在使用现有 sshd 保护。")
+        return
+    config=Path("/etc/fail2ban/jail.d/99-viazen-ssh.local")
+    pending=BASE/"fail2ban-pending"
+    if config.exists() or (client or Path("/etc/fail2ban").exists()) and not pending.exists():
+        raise Stop("已有 Fail2ban 配置，请在原配置中启用 sshd，避免覆盖现有策略。")
+    fields=os.environ.get("SSH_CONNECTION","").split()
+    if len(fields)!=4:
+        raise Stop("请从可确认来源地址的 SSH 会话启用保护。")
+    peer=str(ipaddress.ip_address(fields[0]))
+    ssh_port=int(fields[3])
+    if ("tcp",ssh_port) not in listeners() or not 1<=ssh_port<=65535:
+        raise Stop("当前 SSH 端口未通过监听检查。")
+    firewall_conflict()
+    if not automatic and not confirm(f"保留当前会话，豁免管理来源 {peer}，为 SSH {ssh_port} 安装登录失败保护"):
+        return
+    operation(["apt-get","update"],live=True,timeout=300)
+    previously_active=active("fail2ban.service")
+    atomic(pending,"ViaZen sshd setup\n")
+    atomic(config,f"[sshd]\nenabled = true\nbackend = systemd\nport = {ssh_port}\nignoreip = 127.0.0.0/8 ::1 {peer}\nbanaction = nftables-multiport[table=viazen_f2b]\nmaxretry = 5\nfindtime = 10m\nbantime = 10m\n",0o644)
+    try:
+        operation(["apt-get","-o","DPkg::Lock::Timeout=120","install","-y","--no-install-recommends","fail2ban","python3-systemd"],live=True,timeout=420)
+        operation(["fail2ban-client","-t"])
+        operation(["systemctl","enable","--now","fail2ban.service"])
+        for attempt in range(20):
+            if operation(["fail2ban-client","status","sshd"],check=False).returncode==0:
+                break
+            time.sleep(.5)
+        else:
+            raise Stop("sshd jail 启动未获确认。")
+        atomic(BASE/"fail2ban-owned","sshd\n")
+        pending.unlink(missing_ok=True)
+    except (OSError,Stop,KeyboardInterrupt):
+        config.unlink(missing_ok=True)
+        if previously_active:
+            operation(["fail2ban-client","reload"],check=False)
+        else:
+            operation(["systemctl","disable","--now","fail2ban.service"],check=False)
+        raise
+    print("请保留当前会话，用第二个 SSH 会话验证登录。")
+
+
+def confirm_firewall_trial(deadline):
+    from select import select
+
+    while True:
+        remaining=deadline-time.monotonic()
+        if remaining<=0:
+            return False
+        print(f"剩余 {int(remaining)+1} 秒。第二个 SSH 会话和服务确认可用后输入「确认」永久保存。"
+              "回车无法替代确认，输入 0 立即回退：",end="",flush=True)
+        if not select([sys.stdin],[],[],remaining)[0]:
+            return False
+        value=sys.stdin.readline()
+        if not value or value.strip() in ("0","取消"):
+            return False
+        if value.strip()=="确认":
+            if firewall_trial_confirmed(deadline):
+                return True
+            print("还没有收到第二个 SSH 会话的确认。请在新会话运行上方命令。")
+            continue
+        print("输入无效，可在原倒计时内重试。")
+
+
+def ssh_connection():
+    values=os.environ.get("SSH_CONNECTION","").split()
+    try:
+        if len(values)==4 and all(1<=int(values[i])<=65535 for i in (1,3)):
+            return [str(ipaddress.ip_address(values[0])),values[1],str(ipaddress.ip_address(values[2])),values[3]]
+    except ValueError:
+        pass
+    raise Stop("必须从实际 SSH 会话操作，并保留 SSH_CONNECTION。")
+
+
+def firewall_trial_confirmed(deadline):
+    try:
+        trial=json.loads(TRIAL_STATE.read_text())
+        ack=json.loads(TRIAL_STATE.with_suffix(".ack").read_text())
+        return (time.monotonic()<deadline and trial["deadline"]==ack["deadline"]==deadline and
+                trial["id"]==ack["id"] and ack.get("confirmed") is True)
+    except (OSError,ValueError,KeyError):
+        return False
+
+
+def record_firewall_confirmation():
+    require_root()
+    second=ssh_connection()
+    try:
+        trial=json.loads(TRIAL_STATE.read_text())
+    except (OSError,ValueError):
+        raise Stop("没有正在进行的严格防护试用。") from None
+    if trial["first"]==second:
+        raise Stop("当前是启动试用的会话，请新开第二个 SSH 登录。")
+    if time.monotonic()>=trial["deadline"] or not trial.get("live") or not active("viazen-guard-rescue.timer"):
+        raise Stop("试用没有生效或已过期，请回到原窗口确认恢复状态。")
+    trial["confirmed"]=True
+    atomic(TRIAL_STATE.with_suffix(".ack"),json.dumps(trial))
+    print("第二个 SSH 会话可用。请继续保留本窗口，到原窗口输入「确认」。")
+
+
+def strict_guard(state,*,verify=None):
+    if state.get("staged") or not (state.get("public") or state.get("ip_light") and state.get("plan")):
+        raise Stop("先完成当前部署和备份，再更改防火墙策略。")
+    firewall_conflict()
+    if state.get("strict_firewall"):
+        if confirm("关闭 ViaZen 默认拒绝，保留面板、Tunnel 和 CDN 专用隔离"):
+            state.pop("strict_firewall")
+            refresh_guard(state)
+            save(state)
+        return
+    if set(state.get("access",{}))!=set(state["plan"]):
+        raise Stop("旧节点缺少逐条端口类型记录，已拒绝默认拒绝模式。")
+    listing=output(["ss","-H","-ltnp"])
+    ssh_ports=sorted({int(m[1]) for row in listing.splitlines() if re.search(r'"(?:sshd|sshd-session)"',row)
+                      and (m:=re.search(r":(\d+)$",row.split()[3]))})
+    if not ssh_ports:
+        raise Stop("无法确认有效 SSH 监听，已拒绝默认拒绝。")
+    print("检测到以下 SSH 监听端口",ssh_ports)
+    reserved=[state["remote_panel"]["port"]] if state.get("remote_panel") else []
+    if SUBSTATE.is_file() and (publication:=json.loads(SUBSTATE.read_text()).get("publication")):
+        if active("viazen-aggregate.service"):
+            reserved.append(publication["port"])
+            print("保留正在运行的正式聚合 TCP 端口",publication["port"])
+    value=ask("需要保留的其他 TCP 端口，逗号分隔；没有请直接回车")
+    if value and any(not x.isascii() or not x.isdigit() or not 1<=int(x)<=65535 for x in value.split(",")):
+        raise Stop("附加 TCP 端口输入无效。")
+    extra=sorted(set(reserved+([int(x) for x in value.split(",")] if value else [])))
+    if (SUBSTATE.is_file() and (publication:=json.loads(SUBSTATE.read_text()).get("publication"))
+            and publication["port"] not in extra):
+        raise Stop("请明确保留已经启用的独立聚合端口。")
+    if not sys.stdin.isatty():
+        raise Stop("默认拒绝试用需要交互式 SSH 终端和第二个 SSH 会话。")
+    first=ssh_connection()
+    if int(first[3]) not in ssh_ports:
+        raise Stop("本 SSH 会话端口不在已确认监听中，已停止试用。")
+    new={**state,"strict_firewall":{"ssh":ssh_ports,"extra_tcp":extra}}
+    unit="viazen-guard-rescue"
+    if active(unit+".timer") or active(unit+".service"):
+        raise Stop("上一轮回退仍在运行，请等待完成再试用。")
+    print("试用会继续保留：SSH TCP",ssh_ports,"、显式附加 TCP",extra)
+    for label,p in (("官方普通及兼容订阅",state.get("sub_port") if state.get("public") else None),
+                    ("官方 HTTPS 后台",state.get("panel_port") if state.get("native_admin") else None),
+                    ("Sub-Store 管理",state.get("store_admin",{}).get("port")),
+                    ("第二域名订阅",state.get("subscription_alias",{}).get("port"))):
+        if p:
+            print(label,"TCP",p)
+    for item in state["access"].values():
+        print(item["transport"].upper(),item["port"],
+              {"cdn":"仅 Cloudflare 来源","tunnel":"仅本机 Tunnel"}.get(item["role"],"直连"))
+    print("其余未允许的入站连接默认拒绝。请先准备新的 SSH 登录窗口和独立救援控制台。")
+    print("试用开始后，从新 SSH 窗口以 root 执行 bash /usr/local/lib/viazen/viazen.sh confirm-firewall")
+    print("只登录新窗口不会登记确认。命令成功后回到原窗口输入「确认」。")
+    if not confirm("开始 90 秒试用；超时、取消或原会话中断时恢复试用前规则"):
+        return
+    armed=False
+    committed=False
+    original=GUARD.read_bytes()
+    TRIAL_STATE.with_suffix(".ack").unlink(missing_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(dir=BASE) as work:
+            test=Path(work)/"trial.nft"
+            atomic(test,make_guard(new))
+            operation(["nft","--check","-f",test])
+            atomic(TRIAL_RULES,original)
+            operation(["nft","--check","-f",TRIAL_RULES],name="检查试用前的回退规则")
+            deadline=time.monotonic()+90
+            trial={"first":first,"deadline":deadline,"id":secrets.token_hex(16),"live":False}
+            atomic(TRIAL_STATE,json.dumps(trial))
+            armed=True
+            operation(["systemd-run","--unit="+unit,"--on-active=90s","--timer-property=AccuracySec=1s",
+                       "/usr/sbin/nft","-f",TRIAL_RULES],name="安排独立定时回退")
+            if not active(unit+".timer"):
+                raise Stop("未确认独立回退计时器，已停止试用。")
+            operation(["nft","-f",test])
+            trial["live"]=True
+            atomic(TRIAL_STATE,json.dumps(trial))
+        if not confirm_firewall_trial(deadline):
+            print("未保存试用规则，正在恢复原规则。")
+            return
+        if verify:
+            verify(state,ssh_ports)
+        if time.monotonic()>=deadline or not active(unit+".timer"):
+            raise Stop("试用已经超时，已保留原规则。")
+        operation(["systemctl","stop",unit+".timer"],name="结束已通过确认的独立计时器")
+        if active(unit+".service"):
+            operation(["systemctl","stop",unit+".service"],name="等待已触发的回退任务退出")
+        refresh_guard(new)
+        save(new)
+        committed=True
+        print("默认拒绝策略已持久化。SSH 端口保持原值。")
+    finally:
+        if armed and not committed:
+            operation(["nft","-f",TRIAL_RULES],name="恢复试用前防护规则")
+            atomic(GUARD,original)
+            save(state)
+            operation(["systemctl","stop",unit+".timer",unit+".service"],check=False)
+            print("已恢复试用前的 ViaZen 防护规则。")
+        TRIAL_STATE.with_suffix(".ack").unlink(missing_ok=True)
+        TRIAL_STATE.unlink(missing_ok=True)
+        TRIAL_RULES.unlink(missing_ok=True)
+
+
+def bbr(*,automatic=False):
+    require_root()
+    now=output(["sysctl","-n","net.ipv4.tcp_congestion_control"])
+    qdisc=output(["sysctl","-n","net.core.default_qdisc"])
+    print("当前 TCP 拥塞控制",now,"默认 qdisc",qdisc,"。此操作不改变 QUIC 自身拥塞控制。")
+    original=BASE/"bbr-original.json"
+    persistent=Path("/etc/sysctl.d/91-viazen-bbr.conf")
+    choice="3" if automatic else ask("1 使用 BBR + fq，2 恢复，3 启用并持久化，0 返回",0)
+    if choice in ("1","3"):
+        if now=="bbr" and qdisc=="fq" and choice=="1":
+            print("当前已生效，无需重复修改。")
+            return
+        if not automatic and not confirm("更改这两项 TCP 默认值（立即生效，不重启）"):
+            return
+        if choice=="3" and persistent.exists() and not original.exists():
+            raise Stop("发现现有同名 sysctl 文件，未覆盖。")
+        available=["sysctl","-n","net.ipv4.tcp_available_congestion_control"]
+        if "bbr" not in output(available).split():
+            if loader:=shutil.which("modprobe"):
+                operation([loader,"tcp_bbr"],name="加载系统内核自带的 BBR 模块",check=False)
+            if "bbr" not in output(available).split():
+                raise Stop("当前内核或 VPS 权限无法启用 BBR。现有网络参数保持原值。")
+        if not original.exists(): atomic(original,json.dumps([now,qdisc]))
+        try:
+            operation(["sysctl","-w","net.core.default_qdisc=fq","net.ipv4.tcp_congestion_control=bbr"])
+        except Stop:
+            operation(["sysctl","-w","net.core.default_qdisc="+qdisc,"net.ipv4.tcp_congestion_control="+now],check=False)
+            raise
+        if choice=="3":
+            atomic(persistent,"# ViaZen managed\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n",0o644)
+        print("已启用 BBR + fq。", "已配置开机持久化。" if choice=="3" else "仅本次开机生效。")
+    elif choice=="2":
+        if not original.exists():
+            raise Stop("未找到 ViaZen 保存的原配置。")
+        if not confirm("恢复 ViaZen 保存的两项系统参数"):
+            return
+        old_cc,old_qdisc=json.loads(original.read_text())
+        operation(["sysctl","-w","net.core.default_qdisc="+old_qdisc,"net.ipv4.tcp_congestion_control="+old_cc])
+        if persistent.exists() and persistent.read_text().startswith("# ViaZen managed\n"):
+            persistent.unlink()
+        original.unlink()
+
+
+def diagnostics(state):
+    status()
+    observed=dns_addresses(state["domain"])
+    print("DNS", "、".join(sorted(observed)) if observed else "无结果")
+    print("本机端口",sorted(used_ports().intersection({state["panel_port"],state["sub_port"],*state["plan"].values()})))
+    if state.get("public"):
+        exports=read_node_exports(state)
+        nodes,links,unchecked=exports
+        print("本机受信 HTTPS 返回",len(links),"条基本参数通过的 URI，",unchecked,"条未检查类型")
+        if state["plan"] and confirm("只读核对现有受管入站、认证、TLS 及官方订阅参数"):
+            panel=Panel(state,use_initial=True)
+            users=[row for row in panel.rows("clients") if row.get("enable") and row.get("name")==state["client_name"]]
+            if len(users)!=1:
+                raise Stop("未找到唯一启用的官方订阅用户。请在 S-UI 核对。")
+            identifier=users[0]["id"]
+            config=panel.call(f"clients?id={identifier}")["clients"][0]["config"]
+            profiles={item["id"]:item for item in panel.rows("tls")}
+            installed={row["tag"]:row for row in panel.rows("inbounds")}
+            supported={kind for _,kind,_ in NAMES.values()}
+            for tag in sorted(state["plan"]):
+                row=installed.get(tag)
+                if not row or not row.get("enable") or row["id"] not in users[0]["inbounds"]:
+                    print(tag,"待核对：入站不存在、停用或缺少订阅用户关联。")
+                    continue
+                if row["type"] not in supported:
+                    print(tag,"该协议不在当前 ViaZen 参数检查范围内。请从官方面板核对。")
+                    continue
+                try:
+                    check_node_exports(panel.inbound(row["id"]),config,profiles,exports)
+                except (Stop,ValueError,KeyError,TypeError,AttributeError) as error:
+                    print(tag,"待核对：",str(error) if isinstance(error,Stop) else "官方参数结构不符。")
+                else:
+                    print(tag,"入站与官方输出参数一致；实际连接待测。")
+            print("若有差异，请先记录入站 ID 和异常字段，在 S-UI 只修实际故障对象。此检查未写配置。")
+        sockets=listeners()
+        for node in nodes:
+            if node.get("type") not in ("hysteria2","tuic"):
+                continue
+            p=node.get("server_port")
+            tls=node.get("tls",{})
+            print(node["type"],p,"UDP 本机监听" if ("udp",p) in sockets else "UDP 本机未监听",
+                  "TLS 身份",tls.get("server_name") or node.get("server") or "缺少",
+                  "认证字段", "已提供" if node.get("password") and (node["type"]!="tuic" or node.get("uuid")) else "缺少")
+        print("在客户端网络分别验证 UDP、实际握手及业务传输。云安全组需核对同一 UDP 端口。NaiveProxy 延迟需以实际客户端测量。")
+    print("磁盘可用 MiB",shutil.disk_usage("/").free//1024**2,"TCP 拥塞控制",output(["sysctl","-n","net.ipv4.tcp_congestion_control"]))
+    print("TCP 和 UDP、公网入口、客户端 DNS 及不同 Wi-Fi/移动网络请分开验收。")
+    print("如果客户端解析节点域名得到 198.18.0.0/15 等 Fake-IP，"
+          "请在该客户端网络核对上游 DNS 与节点连接的直连规则，并在独立网络对照。")
+
+
+def network_check():
+    status()
+    mem=Path("/proc/meminfo").read_text().splitlines()[:3]
+    print("内存", " ".join(mem),"磁盘可用 MiB",shutil.disk_usage("/").free//1024**2)
+    print("TCP",output(["sysctl","-n","net.ipv4.tcp_congestion_control"]),"qdisc",output(["sysctl","-n","net.core.default_qdisc"]))
+    print("实际线路体验请在使用节点的同一网络测量。此 HTTPS 检测限速 128 KiB/s，结果用于连通性和传输诊断。")
+    url=ask("可选：输入获准下载的公开 HTTPS 测试资源，回车退出")
+    if not url:
+        return
+    target=urllib.parse.urlsplit(url)
+    if target.scheme!="https" or target.username or target.password or target.query or target.fragment or not target.hostname:
+        raise Stop("请选择不含凭据或查询参数的 HTTPS 静态文件。")
+    name=host(target.hostname)
+    p=target.port or 443
+    if ask("检测位置：1 本机；2 为客户端生成 CDN 单次检测命令",1)=="2":
+        if p not in (443,*CDN_PORTS):
+            raise Stop("该端口不是受支持的 Cloudflare HTTPS 端口。")
+        address=min(verify_edge_dns(name,cloud_nets()),key=lambda value:(ipaddress.ip_address(value).version,value))
+        flags=["curl","-q","-fsS","--proto","=https","--max-time","12","--limit-rate","128K","--range","0-2097151",
+               "--resolve",f"{name}:{p}:{url_host(address)}","-o","/dev/null","-w",
+               "https=%{http_code} tcp=%{time_connect} tls=%{time_appconnect} first=%{time_starttransfer} bytes=%{size_download} Bps=%{speed_download}\n",
+               "--",url]
+        print("在实际客户端的 Bash 终端执行。吞吐为限速样本。")
+        print(shlex.join(flags))
+        return
+    addresses=dns_addresses(name)
+    if not addresses or any(not ipaddress.ip_address(a).is_global for a in addresses):
+        raise Stop("测试资源必须解析到公网。")
+    address=sorted(addresses)[0]
+    if not confirm("从当前 VPS 测试一次 HTTPS 静态文件，最多 2 MiB、12 秒"):
+        return
+    r=operation(["curl","-q","--fail","--silent","--noproxy","*","--proto","=https","--max-time","12",
+                 "--max-filesize","2097152","--limit-rate","128K","--range","0-2097151","--resolve",
+                 f"{name}:{target.port or 443}:{url_host(address)}","-o",os.devnull,"-w",
+                 "HTTP %{http_code} / TCP %{time_connect}s / TLS %{time_appconnect}s / 到首字节 %{time_starttransfer}s / %{size_download} bytes / %{speed_download} B/s",
+                 "--",url],check=False,timeout=16)
+    print(r.stdout.decode("ascii","replace"),"curl 返回码",r.returncode)
+
+
+SUBSTATE=BASE/"substore.json"
+SUBROOT=Path("/opt/viazen-substore")
+SUBDATA=Path("/var/lib/viazen-substore")
+SUBACCOUNT="viazen-substore"
+SUB_ASSETS=(
+    ("https://github.com/sub-store-org/Sub-Store/releases/download/2.44.31/sub-store.bundle.js",
+     "263e7709692908a87c98736b5bcbc1e9f22c690c51c97b2824474c47f63bd048"),
+    ("https://github.com/sub-store-org/Sub-Store-Front-End/releases/download/2.34.5/dist.zip",
+     "168140e29b527c2a81f5f77a5403faca78235aaa72bc7b426d3c89070195a266"),
+)
+SUB_SLUG=re.compile(r"[a-z0-9][a-z0-9-]{0,47}\Z")
+SUB_NATIVE_NAIVE="""function operator(proxies, platform, context) {
+    for (const raw of context.raw || []) {
+        if (typeof raw !== 'string') continue;
+        const text = raw.includes('://') ? raw : b64d(raw.replace(/\\s+/g, ''));
+        for (const line of text.split(/\\r?\\n/)) {
+            if (!line.startsWith('naive+https://')) continue;
+            try {
+                const url = new URL(line);
+                const options = url.searchParams;
+                const port = Number(url.port);
+                const server = url.hostname.replace(/^\\[|\\]$/g, '');
+                if (!url.username || !url.password || !server || !port || url.pathname) continue;
+                if (options.get('padding') !== '1' || options.has('insecure') ||
+                    [...options.keys()].some(key => !['peer','alpn','padding','tfo'].includes(key))) continue;
+                const alpn = options.get('alpn');
+                const tfo = options.get('tfo');
+                if ((alpn && alpn !== 'h2') || (tfo && !['0','1'].includes(tfo))) continue;
+                const node = {
+                    type: 'naive', name: decodeURIComponent(url.hash.slice(1)) || `${server}:${port}`,
+                    server, port, username: decodeURIComponent(url.username), password: decodeURIComponent(url.password),
+                    sni: options.get('peer') || server, 'skip-cert-verify': false,
+                };
+                // Cronet negotiates ALPN itself, as in S-UI's Naive JSON output.
+                if (tfo === '1') node.tfo = true;
+                proxies.push(...ProxyUtils.parse(JSON.stringify(node)));
+            } catch (_) {
+                // Keep the other nodes when a single line cannot be parsed.
+            }
+        }
+    }
+    return proxies;
+}"""
+SUB_EXACT_DUPLICATES="""function operator(proxies) {
+    const seen = new Set();
+    return proxies.filter(proxy => {
+        const {name, _subName, _subDisplayName, _collectionName, _collectionDisplayName, ...config} = proxy;
+        const key = JSON.stringify(config, (_, value) => {
+            if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+            return Object.fromEntries(Object.keys(value).sort().map(field => [field, value[field]]));
+        });
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+    });
+}"""
+
+
+class SubStore:
+    def __init__(self,state):
+        self.state=state
+        self.base=f"http://127.0.0.1:{state['port']}/{state['prefix']}"
+        self.http=urllib.request.build_opener(NoRedirect(),urllib.request.ProxyHandler({}))
+
+    def call(self,path,method="GET",data=None,*,raw=False,timeout=25):
+        request=urllib.request.Request(self.base+path,method=method,
+            data=json.dumps(data).encode() if data is not None else None,
+            headers={"Content-Type":"application/json"})
+        try:
+            with self.http.open(request,timeout=timeout) as reply:
+                blob=reply.read(8*1024**2+1)
+            if len(blob)>8*1024**2:
+                raise Stop("Sub-Store 返回超过大小限制。")
+            if raw:
+                return blob
+            doc=json.loads(blob)
+        except (OSError,ValueError,http.client.HTTPException):
+            raise Stop("Sub-Store 本机 API 不可达或操作失败，地址和订阅内容已隐藏。") from None
+        if not isinstance(doc,dict) or doc.get("status")!="success":
+            raise Stop("Sub-Store 拒绝操作，请核对来源状态。")
+        return doc.get("data")
+
+    def wait_until_ready(self):
+        deadline=time.monotonic()+30
+        while time.monotonic()<deadline:
+            try:
+                self.call("/api/subs",timeout=2)
+                return
+            except Stop:
+                time.sleep(.5)
+        raise Stop("官方 Sub-Store 接口未在规定时间内就绪。")
+
+
+def checked_asset(url,digest,cap):
+    return cached_release(url,digest,cap).read_bytes()
+
+
+def substore_share_bundle(bundle):
+    # The pinned Node bundle uses cy/Y1 for consuming/looking up a share token.
+    # Preserve its data and exporters. Replace only the merged share middleware.
+    start=br'let n=decodeURIComponent(e._parsedUrl.pathname)||"/";if(be_merge&&e.path.startsWith("/share/")&&e.query.token){'
+    end=b'let s=_N(e.path,"/",!1);if(mergedFrontend'
+    replacement=br'''if(be_merge && /^\/share\/(sub|col)(\/|$)/.test(e.path)) {
+        const match = /^\/share\/(sub|col)\/([^/?]+)(?:\/([A-Za-z0-9-]+))?\?([^#]+)$/.exec(e.originalUrl);
+        if (!match) return t.status(404).end();
+        if (e.method !== "GET" && e.method !== "HEAD") return t.status(405).end();
+        const [, type, encodedName, pathTarget, query] = match;
+        const standard = /^token=([A-Za-z0-9_-]{21,96})(?:&target=([A-Za-z0-9-]+))?$/.exec(query);
+        const targetFirst = standard ? null : /^target=([A-Za-z0-9-]+)&token=([A-Za-z0-9_-]{21,96})$/.exec(query);
+        if (!standard && !targetFirst) return t.status(404).end();
+        const token = standard ? standard[1] : targetFirst[2];
+        const queryTarget = standard ? standard[2] : targetFirst[1];
+        const target = pathTarget || queryTarget;
+        const allowed = ["V2Ray","URI","ClashMeta","Clash","Shadowrocket","Stash","Surge","Loon","QX","sing-box","JSON"];
+        if ((pathTarget && queryTarget) || (target && !allowed.includes(target))) return t.status(404).end();
+        let name;
+        try { name = decodeURIComponent(encodedName); } catch { return t.status(404).end(); }
+        const encoding = encodedName.replace(/%[0-9a-f]{2}/gi, escape =>
+            /^%(21|27|28|29|2A)$/i.test(escape) ? decodeURIComponent(escape) : escape.toUpperCase());
+        if (encodeURIComponent(name) !== encoding || /[\/\\\x00-\x1f\x7f]|%[0-9a-f]{2}/i.test(name) || name === "." || name === "..") {
+            return t.status(404).end();
+        }
+        const identity = { token, type, name };
+        const share = e.method === "HEAD" ? Y1(identity) : cy(identity);
+        if (!share) return t.status(404).end();
+        e.subStoreShareToken = share;
+        const agent = e.headers["user-agent"] || "";
+        const verge = /\bclash-verge(?:-rev)?(?:[\/\s]|$)/i.test(agent);
+        if (target) e.query.target = target;
+        else if (verge || /^mihomo(?:[\/\s]|$)/i.test(agent)) e.query.target = "ClashMeta";
+        if (verge && !target) {
+            const send = t.send.bind(t);
+            t.send = body => send(t.statusCode === 200 && typeof body === "string" && /^proxies:\s*\n\s*-/.test(body)
+                ? body.trimEnd() + "\nmode: rule\nproxy-groups:\n  - name: ViaZen\n    type: select\n    include-all-proxies: true\nrules:\n  - MATCH,ViaZen\n"
+                : body);
+        }
+        return r();
+    }
+    '''
+    if hashlib.sha256(bundle).hexdigest()==SUB_ASSETS[0][1] and bundle.count(start)==1:
+        before,_,rest=bundle.partition(start)
+        original,marker,after=rest.partition(end)
+        v2ray_output=b'mt.encode(t.join('+bytes([96,10,96])+b'))'
+        if marker and bundle.count(v2ray_output)==1:
+            patched=before+replacement+start+original+marker+after
+            return patched.replace(v2ray_output,v2ray_output.replace(b't.join',b't.filter(Boolean).join'))
+    raise Stop("官方 Sub-Store 固定包不匹配，无法安全应用分享路由修复。")
+
+
+def substore_unit(name,text):
+    atomic(UNITS/name,text,0o644)
+
+
+def substore_health(sub):
+    for attempt in range(5):
+        pid=output(["systemctl","show","viazen-substore.service","-p","MainPID","--value"])
+        sockets=listeners().get(("tcp",sub["port"]),[])
+        if sockets and any(addr!=f"127.0.0.1:{sub['port']}" for addr,_ in sockets):
+            raise Stop("Sub-Store 原始管理端口存在非回环监听，HTTPS 后台未开启。")
+        if pid.isdecimal() and int(pid)>1 and sockets and all(
+                re.search(rf"\bpid={pid}(?:,|\))",owner) for _,owner in sockets):
+            try:
+                if isinstance(SubStore(sub).call("/api/subs",timeout=2),list):
+                    return
+            except Stop:
+                pass
+        if attempt<4:
+            time.sleep(.5)
+    raise Stop("Sub-Store 的 MainPID、回环监听或官方 API 尚未就绪。可查看 systemctl status 与 journalctl -u viazen-substore.service。")
+
+
+def substore_install(*,planned_port=None):
+    import io
+    import zipfile
+    if SUBSTATE.exists() or SUBROOT.exists() or SUBDATA.exists():
+        raise Stop("发现既有 Sub-Store 配置，请使用连接或维护。")
+    node=shutil.which("node")
+    existing_node=node
+    if node and not re.match(r"v(?:22|24)\.",output([node,"--version"])):
+        node=None
+    local_port=planned_port if planned_port is not None else port(ask("Sub-Store 回环端口",3301))
+    if local_port in used_ports():
+        raise Stop("回环端口已占用。")
+    if planned_port is None and not confirm("安装固定版官方 Sub-Store，管理界面仅经 SSH 回环使用"):
+        return
+    distro_node=not existing_node and re.match(r"(?:\d+:)?(?:22|24)\.",apt_candidate("nodejs"))
+    private_node=not node and not distro_node
+    if private_node and planned_port is None and not confirm("为聚合服务单独安装固定 Node.js 24.22.3，不更换系统 Node"):
+        return
+    packages=(["nodejs"] if distro_node else [])+([] if shutil.which("nft") else ["nftables"])
+    if packages:
+        if planned_port is None and not confirm("从当前发行版的软件源安装缺少的 "+ "、".join(packages)):
+            return
+        operation(["apt-get","update"],live=True,timeout=300)
+        if "nodejs" in packages and not re.match(r"(?:\d+:)?(?:22|24)\.",apt_candidate("nodejs")):
+            raise Stop("当前软件源没有受支持的 Node.js 22/24，请先准备可信运行时。")
+        operation(["apt-get","install","-y","--no-install-recommends",*packages],live=True,timeout=300)
+        node=shutil.which("node")
+        if (not private_node and (not node or not re.match(r"v(?:22|24)\.",output([node,"--version"])))) or not shutil.which("nft"):
+            raise Stop("可选组件依赖未通过实际能力复查。")
+    print_step_progress("Sub-Store 核心安装",1,4,"端口与依赖已核对，开始获取官方发布包")
+    bundle,frontend=[checked_asset(url,h,32*1024**2) for url,h in SUB_ASSETS]
+    print_step_progress("Sub-Store 核心安装",2,4,"官方发布包已校验，开始解包")
+    with zipfile.ZipFile(io.BytesIO(frontend)) as archive:
+        files=[entry for entry in archive.infolist() if not entry.is_dir()]
+        entry=next((Path(item.filename) for item in files if Path(item.filename).name=="index.html"),None)
+        if entry is None or sum(item.file_size for item in files)>96*1024**2:
+            raise Stop("官方前端目录结构异常。")
+        unboxed=[]
+        for item in files:
+            path=Path(item.filename)
+            if path.is_absolute() or ".." in path.parts or not path.is_relative_to(entry.parent):
+                raise Stop("官方前端包含无效路径。")
+            unboxed.append((path.relative_to(entry.parent),archive.read(item)))
+    if private_node:
+        release="node-v24.22.3-linux-x64"
+        data=checked_asset("https://nodejs.org/dist/v24.22.3/"+release+".tar.xz","4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb",55*1024**2)
+        with tempfile.TemporaryDirectory(dir=SUBROOT.parent) as tmp:
+            candidate=Path(tmp)/"node"
+            with tarfile.open(fileobj=io.BytesIO(data),mode="r:xz") as archive:
+                member=archive.getmember(release+"/bin/node")
+                if not member.isfile() or not 0<member.size<200*1024**2:
+                    raise Stop("Node 发布包结构异常。")
+                license_file=archive.getmember(release+"/LICENSE")
+                if not license_file.isfile() or not 0<license_file.size<2*1024**2:
+                    raise Stop("独立 Node 发行包缺少许可证。")
+                license_text=archive.extractfile(license_file).read()
+                with candidate.open("xb") as target:
+                    shutil.copyfileobj(archive.extractfile(member),target)
+            candidate.chmod(0o755)
+            if output([candidate,"--version"])!="v24.22.3":
+                raise Stop("独立 Node 运行时未通过版本检查。")
+            SUBROOT.mkdir()
+            node=str(SUBROOT/"node")
+            candidate.replace(node)
+            atomic(SUBROOT/"NODE-LICENSE",license_text,0o644)
+        del data
+    else:
+        SUBROOT.mkdir()
+    operation(["useradd","--system","--user-group","--home-dir",SUBDATA,"--shell","/usr/sbin/nologin",SUBACCOUNT])
+    account=pwd.getpwnam(SUBACCOUNT)
+    SUBROOT.chmod(0o755)
+    SUBDATA.mkdir(mode=0o700)
+    os.chown(SUBDATA,account.pw_uid,account.pw_gid)
+    atomic(SUBROOT/"sub-store.upstream.js",bundle,0o644)
+    atomic(SUBROOT/"sub-store.bundle.js",substore_share_bundle(bundle),0o644)
+    for path,data in unboxed:
+        full=SUBROOT/"web"/path
+        atomic(full,data,0o644)
+        parent=full.parent
+        while parent!=SUBROOT:
+            parent.chmod(0o755)
+            parent=parent.parent
+    prefix="admin-"+secrets.token_hex(20)
+    a4=", ".join(item for item in BOUNDARY if ":" not in item)
+    a6=", ".join(item for item in BOUNDARY if ":" in item)
+    uid=account.pw_uid
+    rules=BASE/"substore.nft"
+    atomic(rules,f"""add table inet viazen_substore
+delete table inet viazen_substore
+table inet viazen_substore {{
+  chain egress {{
+    type filter hook output priority -20; policy accept;
+    meta skuid {uid} ct state established,related accept
+    meta skuid {uid} oifname "lo" ip daddr 127.0.0.53 udp dport 53 accept
+    meta skuid {uid} oifname "lo" ip daddr 127.0.0.53 tcp dport 53 accept
+    meta skuid {uid} fib daddr type local drop
+    meta skuid {uid} ip daddr {{ {a4} }} drop
+    meta skuid {uid} ip6 daddr {{ {a6} }} drop
+  }}
+}}
+""")
+    operation(["nft","--check","-f",rules])
+    substore_unit("viazen-substore-guard.service",f"""[Unit]
+Description=ViaZen Sub-Store egress guard
+After=nftables.service
+Before=viazen-substore.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f {rules}
+ExecReload=/usr/sbin/nft -f {rules}
+[Install]
+WantedBy=multi-user.target
+""")
+    substore_unit("viazen-substore.service",f"""[Unit]
+Description=Official Sub-Store
+Requires=viazen-substore-guard.service
+After=viazen-substore-guard.service network.target
+[Service]
+User={SUBACCOUNT}
+Group={SUBACCOUNT}
+WorkingDirectory={SUBDATA}
+Environment=SUB_STORE_DATA_BASE_PATH={SUBDATA}
+Environment=SUB_STORE_BACKEND_API_HOST=127.0.0.1
+Environment=SUB_STORE_BACKEND_API_PORT={local_port}
+Environment=SUB_STORE_BACKEND_MERGE=1
+Environment=SUB_STORE_FRONTEND_BACKEND_PATH=/{prefix}
+Environment=SUB_STORE_FRONTEND_PATH={SUBROOT}/web
+ExecStart={node} --max-old-space-size=160 {SUBROOT}/sub-store.bundle.js
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths={SUBDATA}
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=230M
+StandardOutput=null
+StandardError=null
+[Install]
+WantedBy=multi-user.target
+""")
+    state={"owned":True,"port":local_port,"prefix":prefix}
+    print_step_progress("Sub-Store 核心安装",3,4,"运行时、前端和服务文件已就绪，开始验证回环接口")
+    operation(["systemctl","daemon-reload"])
+    operation(["systemctl","enable","--now","viazen-substore-guard.service","viazen-substore.service"])
+    try:
+        SubStore(state).wait_until_ready()
+    except Stop:
+        operation(["systemctl","disable","--now","viazen-substore.service"],check=False)
+        raise
+    atomic(SUBSTATE,json.dumps(state))
+    print_step_progress("Sub-Store 核心安装",4,4,"回环接口已核验并登记")
+    print("官方 Sub-Store 本机管理接口已就绪，公网尚未开放。")
+
+
+def substore_connect():
+    local_port=port(ask("现有 Sub-Store 经 SSH 映射的回环端口"))
+    prefix=getpass.getpass("现有实例的管理前缀（不回显）：").strip().strip("/")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{12,96}",prefix):
+        raise Stop("需要已有实例的独立管理前缀。")
+    state={"owned":False,"port":local_port,"prefix":prefix}
+    owned=SUBSTATE.exists() and json.loads(SUBSTATE.read_text()).get("owned")
+    if owned:
+        raise Stop("本机已有 ViaZen 管理的聚合实例。未覆盖连接配置。")
+    SubStore(state).call("/api/subs")
+    atomic(SUBSTATE,json.dumps(state))
+    print("现有 Sub-Store 已连接。保留 SSH 转发供后续维护。")
+
+
+def pasted_nodes(encoded):
+    fd=sys.stdin.fileno()
+    if not os.isatty(fd):
+        raise Stop("请在受信交互终端粘贴。")
+    original=termios.tcgetattr(fd)
+    hidden=original.copy()
+    hidden[3]&=~(termios.ECHO|termios.ECHONL|termios.ICANON)
+    hidden[6]=original[6][:]
+    hidden[6][termios.VMIN]=1
+    hidden[6][termios.VTIME]=0
+    rows=[]
+    size=0
+    try:
+        termios.tcsetattr(fd,termios.TCSANOW,hidden)
+        print("粘贴 Base64 内容，空行结束。" if encoded else "每行一条 URI，空行结束。",flush=True)
+        while True:
+            row=sys.stdin.readline(700001)
+            if not row or row=="\n":
+                break
+            size+=len(row)
+            if size>700000 or not row.endswith("\n"):
+                raise Stop("粘贴内容超出上限。")
+            rows.append(row.strip())
+    finally:
+        termios.tcsetattr(fd,termios.TCSAFLUSH,original)
+    if encoded:
+        try:
+            payload="".join(rows).encode("ascii")
+            rows=base64.b64decode(payload+b"="*(-len(payload)%4),altchars=b"-_",validate=True).decode("utf-8").splitlines()
+        except (ValueError,UnicodeError):
+            raise Stop("Base64 或其 UTF-8 内容无效。") from None
+    if not 1<=len(rows)<=50:
+        raise Stop("每次需包含 1 至 50 个节点。")
+    return rows
+
+
+def sub_source(api):
+    kind=ask("来源 1 机场 HTTPS，2 自建 VPS HTTPS，3 单条节点 URI，4 按数量输入，5 多行粘贴，6 Base64 导入")
+    groups={"1":"airport","2":"vps","3":"uri","4":"uri","5":"uri","6":"uri"}
+    if kind not in groups:
+        raise Stop("请选择有效来源类型。")
+    name=ask("来源标识（英文小写、数字、短横线）")
+    if not SUB_SLUG.fullmatch(name):
+        raise Stop("来源标识不合规。")
+    name=groups[kind]+"-"+name
+    if any(row["name"]==name for row in api.call("/api/subs")):
+        raise Stop("同名来源已经存在。")
+    source={"name":name}
+    if kind in ("3","4","5","6"):
+        if kind in ("5","6"):
+            links=pasted_nodes(kind=="6")
+        else:
+            count="1" if kind=="3" else ask("节点数量（1 至 50）")
+            if not re.fullmatch(r"[1-9]\d?",count,flags=re.ASCII) or int(count)>50:
+                raise Stop("请输入 1 至 50。")
+            links=[getpass.getpass(f"粘贴第 {i+1} 条独立节点 URI（不回显）：").strip() for i in range(int(count))]
+        for index,value in enumerate(links):
+            if len(value)>(32768 if kind=="3" else 8192) or not re.fullmatch(r"(?:vless|ss|vmess|trojan|hysteria2|tuic|anytls|naive\+https)://[^\s\x00-\x1f\x7f]+",value):
+                raise Stop(f"第 {index+1} 条 URI 格式不符，未保存来源。")
+        source.update(source="local",content="\n".join(dict.fromkeys(links)))
+    else:
+        value=getpass.getpass("来源 HTTPS 地址（不回显）：").strip()
+        parsed=urllib.parse.urlsplit(value)
+        if parsed.scheme!="https" or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
+            raise Stop("来源须为实际公网 DNS 的可信 HTTPS 地址。")
+        addresses=dns_addresses(parsed.hostname)
+        if not addresses or any(
+                   not ipaddress.ip_address(x).is_global for x in addresses):
+            raise Stop("来源须为实际公网 DNS 的可信 HTTPS 地址。")
+        source.update(source="remote",url=value,noFlow=True)
+        if kind=="2":
+            source.update(ua="ViaZen/1.1.1",noCache=True,
+                          process=[{"type":"Script Operator","args":{"mode":"script","content":SUB_NATIVE_NAIVE}}])
+    created=api.call("/api/subs","POST",source)
+    if created.get("name")!=name or not any(row["name"]==name for row in api.call("/api/subs")):
+        raise Stop("新增来源未通过回读。")
+    if kind=="2" and SUBSTATE.is_file():
+        cur_sub=json.loads(SUBSTATE.read_text())
+        managed=list(dict.fromkeys([*(cur_sub.get("managed_vps_sources") or []),name]))
+        cur_sub["managed_vps_sources"]=managed
+        atomic(SUBSTATE,json.dumps(cur_sub))
+    print("正式来源",name,"已在上游保存。")
+
+
+def sub_collection(api):
+    sources=api.call("/api/subs")
+    for n,row in enumerate(sources,1):
+        print(n,row["name"])
+    if not sources:
+        raise Stop("请先录入来源。")
+    selected=ask("回车选全部，vps 仅自建，airport 仅机场，或输入逗号分隔的编号","all")
+    if selected=="all":
+        names=[x["name"] for x in sources]
+    elif selected in ("vps","airport"):
+        names=[x["name"] for x in sources if x["name"].startswith(selected+"-")]
+        if not names:
+            raise Stop("没有匹配该类别的来源。")
+    else:
+        try:
+            values=list(dict.fromkeys(int(v) for v in selected.split(",")))
+            if any(not 1<=v<=len(sources) for v in values):
+                raise ValueError
+            names=[sources[v-1]["name"] for v in values]
+        except ValueError:
+            raise Stop("选择无效。") from None
+    name=ask("集合标识（英文小写、数字、短横线）")
+    if not SUB_SLUG.fullmatch(name):
+        raise Stop("集合标识不合规。")
+    existing=any(row["name"]==name for row in api.call("/api/collections"))
+    if not confirm(("更新" if existing else "创建")+"集合 "+name):
+        return
+    save_sub_collection(api,name,names,existing=existing)
+    print("集合",name,"已保存。新集合仅合并连接配置完全一致的节点，保留同 IP 或同名的不同配置。")
+
+
+def save_sub_collection(api,name,names,*,existing=False):
+    path="/api/collection/"+name
+    body={"name":name,"subscriptions":names}
+    if existing:
+        api.call(path,"PATCH",body)
+    else:
+        body["ignoreFailedRemoteSub"]="fallbackQuiet"
+        body["process"]=[{"type":"Script Operator","args":{"mode":"script","content":SUB_EXACT_DUPLICATES}},
+                         {"type":"Handle Duplicate Operator","args":{"action":"rename","field":["name"]}}]
+        api.call("/api/collections","POST",body)
+    actual=api.call(path)
+    if actual.get("subscriptions")!=names or not existing and actual.get("ignoreFailedRemoteSub")!=body["ignoreFailedRemoteSub"]:
+        raise Stop("集合未通过实际回读。")
+
+
+def aggregate_provider_rows(data):
+    lines=data.decode("utf-8").strip().splitlines()
+    if not lines or lines[0]!="proxies:" or any(not row.startswith("  - ") for row in lines[1:]):
+        raise ValueError("invalid fixed exporter provider")
+    return [json.loads(row[4:]) for row in lines[1:]]
+
+
+def aggregate_format_keys(data,target):
+    def key(name,kind,address,p):
+        return name,URI_TYPES.get(kind,kind),*node_endpoint(address,p)
+
+    if target in ("ClashMeta","Stash") or target=="Shadowrocket" and data.startswith(b"proxies:"):
+        return [key(n["name"],n["type"],n["server"],n["port"]) for n in aggregate_provider_rows(data)]
+    if target=="sing-box":
+        return [key(n["tag"],n["type"],n["server"],n["server_port"])
+                for n in json.loads(data)["outbounds"] if n.get("server")]
+    if not data.strip():
+        return []
+    rows=[]
+    for uri in subscription_lines(data,allow_empty_lines=target=="V2Ray"):
+        identity=parse_node_uri(uri)
+        parsed=urllib.parse.urlsplit(uri)
+        title=urllib.parse.unquote(parsed.fragment)
+        if parsed.scheme=="vmess":
+            encoded=uri[8:].split("#",1)[0].split("?",1)[0]
+            title=json.loads(decode_node_base64(encoded.encode("ascii"))).get("ps",title)
+        rows.append(key(title,*identity[:3]) if identity else None)
+    return rows
+
+
+def inspect_aggregate_formats(api,name):
+    source_ids=api.call("/api/collection/"+name)["subscriptions"]
+    options="?noCache=true&noFlow=true"
+    available=0
+    for source in source_ids:
+        try:
+            rows=json.loads(api.call(f"/download/{urllib.parse.quote(source,safe='')}/JSON"+options,raw=True))
+            if not isinstance(rows,list) or not rows:
+                raise ValueError
+        except (Stop,OSError,ValueError):
+            print("来源",source,"刷新失败或无有效节点；请核对该来源地址及认证。")
+        else:
+            available+=len(rows)
+            print("来源",source,"预处理后",len(rows),"项。")
+    path=f"/download/collection/{name}/"
+    nodes=json.loads(api.call(path+"JSON"+options,raw=True))
+    if not isinstance(nodes,list) or not nodes:
+        raise Stop("集合未返回有效节点列表。")
+    expected=[(row["name"],URI_TYPES.get(row["type"],row["type"]),*node_endpoint(row["server"],row["port"]))
+              for row in nodes]
+    delta=available-len(expected)
+    print(f"官方集合刷新成功，共 {len(expected)} 项。来源 {len(source_ids)} 个；来源预处理后 {available} 项。")
+    if delta>=0:
+        print("集合去重或过滤差额",delta,"项；以当前集合处理规则为准。")
+    for target in ("URI","V2Ray","ClashMeta","sing-box","Shadowrocket","Stash"):
+        try:
+            actual=aggregate_format_keys(api.call(path+target+options,raw=True),target)
+        except (Stop,OSError,ValueError,KeyError,AttributeError,TypeError):
+            print(target,f"未核对 {len(expected)} 个集合节点。转换失败、格式不支持或正文不符合预期。")
+            continue
+        remaining=Counter(actual)
+        missing=[]
+        for number,key in enumerate(expected,1):
+            if remaining[key]:
+                remaining[key]-=1
+            else:
+                missing.append((number,key[1]))
+        print(target,"输出",len(actual),"条，已匹配",len(expected)-len(missing),"项，差额",len(missing),"项。")
+        for number,kind in missing:
+            reason="此 URI 导出格式不支持 Naive；可用 sing-box" if kind=="naive" and target in ("URI","V2Ray") else "上游格式未返回对应节点，请核对协议和转换选项"
+            print(f"  集合第 {number} 项 ({kind})：{reason}。")
+
+
+def substore_publish(state,api,*,plan=None,dns_token="",recovery=None,batch=None):
+    if not state.get("owned") or not active("viazen-substore-guard.service"):
+        raise Stop("仅能发布本机低权限且出口保护正常的独立聚合实例。")
+    nginx=ensure_nginx() if (plan or batch) else shutil.which("nginx")
+    if not nginx:
+        raise Stop("需要受管理员维护的 nginx。不会替换、重启或重配其他 nginx 服务。")
+    capabilities=operation([nginx,"-V"])
+    can_profile=b"--with-http_sub_module" in capabilities.stderr+capabilities.stdout
+    operation(["nft","list","table","inet","viazen_substore"],name="复查聚合服务出口保护")
+    formats={"uri":"URI","uri-base64":"V2Ray","mihomo-provider":"ClashMeta","substore-json":"JSON"}
+    before=state.get("publication")
+    optional={"sing-box-outbounds":"sing-box","shadowrocket":"Shadowrocket","stash":"Stash","surge":"Surge","loon":"Loon","quantumult-x":"QX"}
+    publication=before or (recovery[0] if recovery else None)
+    records=dict(publication.get("collections",{publication.get("collection"): {"secret":publication.get("secret"),"enabled": True}})) if publication else {}
+    def probe_collection_formats(col_name,*,tolerant=False):
+        try:
+            api.call("/api/collection/"+col_name)
+            for target in formats.values():
+                data=api.call(f"/download/collection/{col_name}/{target}?noFlow=true",raw=True)
+                if not data.strip():
+                    raise Stop("上游集合存在空输出，无法生成私密链接。")
+                if target=="ClashMeta" and not re.search(br'(?m)^proxies:\s*\n\s*-',data):
+                    raise Stop("官方节点列表不符合 Provider 容器格式。")
+        except (Stop,OSError,ValueError):
+            if tolerant:
+                return None
+            raise
+        found=[]
+        for label,target in optional.items():
+            try:
+                data=api.call(f"/download/collection/{col_name}/{target}?noFlow=true",raw=True).strip()
+                if target=="sing-box":
+                    usable=any(n.get("server") and n.get("server_port") for n in json.loads(data).get("outbounds",[]))
+                elif target=="Stash" or target=="Shadowrocket" and data.startswith(b"proxies:"):
+                    usable=bool(re.search(br'(?m)^proxies:\s*\n\s*-',data))
+                else:
+                    usable=bool(data and not data.lower().startswith((b"<",b"{",b"error")) and (b"://" in data or b"=" in data or target=="Shadowrocket" and b"://" in base64.b64decode(data,validate=True)))
+                if usable:
+                    found.append(label)
+                    if target=="sing-box" and can_profile and data.startswith(b'{\n  "outbounds":'):
+                        found.append("sing-box")
+            except (Stop,ValueError,TypeError,AttributeError):
+                continue
+        return found
+
+    batch_verified=[]
+    if batch is not None:
+        if not before:
+            raise Stop("联合聚合发布需要本机已开启正式 HTTPS 聚合。")
+        action="1"
+        old_secret=None
+        for rm_name in batch.get("remove") or ():
+            records.pop(rm_name,None)
+        pub_names=list(batch.get("publish") or ())
+        if not pub_names:
+            raise Stop("联合聚合缺少可发布的有效集合。")
+        strict_names=set(batch.get("strict") or ())
+        for col_name in pub_names:
+            if not SUB_SLUG.fullmatch(col_name):
+                raise Stop("集合标识不合规。")
+            prior=records.get(col_name,{})
+            col_secret=prior.get("secret") or secrets.token_urlsafe(34)
+            avail=probe_collection_formats(col_name,tolerant=col_name not in strict_names)
+            if avail is not None:
+                records[col_name]={**prior,"secret":col_secret,"enabled":True,"formats":avail}
+                batch_verified.append(col_name)
+            else:
+                default_fmt=prior.get("formats") or (["sing-box-outbounds","sing-box"] if can_profile else ["sing-box-outbounds"])
+                records[col_name]={**prior,"secret":col_secret,"enabled":True,"formats":default_fmt}
+        name=pub_names[0]
+        secret=records[name]["secret"]
+    else:
+        name=plan["collection"] if plan else ask("要发布的已验证集合")
+        if not SUB_SLUG.fullmatch(name):
+            raise Stop("集合标识不合规。")
+        action="1"
+        if not plan and name in records:
+            action=ask("1 发布或保留链接；2 独立轮换；3 停用下载；4 删除发布（保留上游集合）",1)
+        if action not in ("1","2","3","4"):
+            raise Stop("未知集合操作。")
+        available=probe_collection_formats(name) if action in ("1","2") else []
+        prior=records.get(name,{})
+        old_secret=prior.get("secret")
+        secret=old_secret if old_secret and action!="2" else secrets.token_urlsafe(34)
+        if action=="4":
+            records.pop(name)
+        else:
+            records[name]={**prior,"secret":secret,"enabled":action!="3","formats":available if action in ("1","2") else prior.get("formats",[])}
+    location=BASE/"aggregate"
+    conf=location/"nginx.conf"
+    cert,key=location/"fullchain.pem",location/"privkey.pem"
+    if before:
+        domain,exposed=before["domain"],before["port"]
+        addresses=tuple(before.get("origin_addresses",[before.get("origin_address","")]))
+        if plan and (domain!=plan["host"] or exposed!=plan["port"] or before.get("origin_nets")
+                     or addresses!=selected_addresses(plan)):
+            raise Stop("现有聚合发布与已授权的部署计划不同，保留原发布。")
+        blob=check_tls(cert,key,domain)
+        certificate_source=before.get("certificate_source","import")
+        nets=before.get("origin_nets",{})
+        zone=before.get("zone","")
+        ip=before.get("origin_address","")
+        if nets and action in ("1","2"):
+            if not zone or not ip:
+                raise Stop("既有橙云发布缺少来源授权信息，请核对后再发布。")
+            nets,edges=check_subscription_edge(domain,ip,zone,exposed)
+    elif plan:
+        domain,exposed,ip=plan["host"],plan["port"],plan["address"]
+        addresses=selected_addresses(plan)
+        nets={}
+        zone=""
+        protect_domain(domain)
+        if ip_identity(domain):
+            if domain!=ip:
+                raise Stop("聚合 IP 与部署计划不一致。")
+        else:
+            verify_direct_dns(domain,addresses,wait=True)
+        if exposed in used_ports():
+            raise Stop("预留的正式聚合端口已占用。")
+        blob,certificate_source=(recovery[1] if recovery else
+            certificate_material([domain],"aggregate",email_hint=plan["email"],
+                                 dns_token=dns_token,automatic=True,ipv6=ipv6_enabled(plan)))
+    else:
+        host_state=current() if STATE.exists() else {}
+        default_addrs=selected_addresses(host_state) if host_state.get("address") else ()
+        value=ask("聚合域名或本机已授权的公网 IP（支持 IPv4 / IPv6）")
+        domain=valid_ip(value) if ip_identity(value) else host(value)
+        protect_domain(domain)
+        if ip_identity(domain):
+            ip=domain
+            addresses=(domain,)
+            orange=False
+        else:
+            if default_addrs and confirm(f"沿用当前部署的公网地址（{'、'.join(default_addrs)}）"):
+                addresses=default_addrs
+                ip=addresses[0]
+            else:
+                addr_plan=plan_addresses(zone="manual")
+                addresses=selected_addresses(addr_plan)
+                ip=addresses[0]
+            orange=ipv4_enabled({"address":ip}) and confirm("聚合下载使用橙云并限制官方回源地址（默认灰云）")
+        if orange:
+            addresses=(ip,)
+        exposed=port(ask("独立 HTTPS 聚合端口",2087 if orange else 24496))
+        nets={}
+        zone=""
+        if orange:
+            zone=host(ask("该聚合子域名所属的授权 DNS 区域"))
+            protect_domain(zone)
+            if not domain.endswith("."+zone):
+                raise Stop("聚合入口须为该区域的独立子域名。")
+            nets,edges=check_subscription_edge(domain,ip,zone,exposed)
+        elif ip_identity(domain):
+            if ip_identity(domain).version==6 and domain not in public_ipv6_candidates():
+                raise Stop("所选聚合 IPv6 未在本机就绪。")
+        else:
+            verify_direct_dns(domain,addresses)
+        if exposed in used_ports():
+            raise Stop("端口已占用。")
+        blob,certificate_source=certificate_material([domain],"aggregate",edge=orange,
+                                                     ipv6=any(":" in a for a in addresses))
+    if STATE.exists() and (policy:=current().get("strict_firewall")) and exposed not in policy["extra_tcp"]:
+        raise Stop("当前默认拒绝策略尚未显式开放此聚合端口。")
+    if not plan and batch is None and not confirm("只开放集合下载的固定路径和端口"):
+        return
+    location.mkdir(mode=0o700,exist_ok=True)
+    originals={f:(f.read_bytes(),f.stat().st_mode&0o777) for f in (conf,cert,key) if f.is_file()}
+    origin_geo=""
+    origin_acl=""
+    if nets:
+        origin_geo="geo $viazen_origin { default 0; 127.0.0.1 1;\n"+"\n".join(f"{ipaddress.ip_network(cidr)} 1;" for cidr in nets["net4"]+nets["net6"])+"\n}"
+        origin_acl="if ($viazen_origin = 0) { return 403; }"
+    guard=[]
+    published_secrets=set()
+    for collection,record in records.items():
+        if not record["enabled"]:
+            continue
+        if not SUB_SLUG.fullmatch(collection):
+            raise Stop("已保存的发布集合名称格式无效。")
+        collection_secret=record.get("secret","")
+        if (not isinstance(collection_secret,str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,96}",collection_secret)
+                or collection_secret in published_secrets):
+            raise Stop("已保存的集合下载凭据格式不正确或与其他集合重复。")
+        published_secrets.add(collection_secret)
+        host_label=re.fullmatch(r"viazen-([a-z]{2}[0-9]{2}|ip-[a-f0-9]{8})",collection)
+        profile_title=f"ViaZen {host_label[1].upper()} Merge" if host_label else collection
+        metadata=f'add_header Profile-Title "{profile_title}";'
+        targets={**formats,**{key:optional[key] for key in record.get("formats",[]) if key in optional}}
+        for label,target in targets.items():
+            guard.append(f"""
+    location = /{collection_secret}/{label} {{
+      if ($request_uri != "/{collection_secret}/{label}") {{ return 404; }}
+      if ($request_method !~ ^(GET|HEAD)$) {{ return 405; }}
+      proxy_pass http://127.0.0.1:{state["port"]}/{state["prefix"]}/download/collection/{collection}/{target}?noFlow=true;
+      proxy_hide_header Cache-Control;
+      proxy_hide_header Profile-Title;
+      proxy_hide_header Subscription-Userinfo;
+      {metadata}
+      add_header Cache-Control "private, no-store" always;
+      add_header Referrer-Policy "no-referrer" always;
+    }}""")
+        if "sing-box" in record.get("formats",[]):
+            if not can_profile:
+                raise Stop("现有 sing-box 完整订阅依赖 Nginx http_sub_module；请先恢复该模块。")
+            guard.append(f"""location = /{collection_secret}/sing-box {{
+      if ($request_uri != "/{collection_secret}/sing-box") {{ return 404; }}
+      if ($request_method !~ ^(GET|HEAD)$) {{ return 405; }}
+      proxy_set_header Accept-Encoding "";
+      proxy_pass http://127.0.0.1:{state["port"]}/{state["prefix"]}/download/collection/{collection}/sing-box?noFlow=true;
+      sub_filter_types *;
+      sub_filter_once on;
+      sub_filter '"outbounds":' '"inbounds":[{{"type":"mixed","listen":"127.0.0.1","listen_port":2080}}],"outbounds":';
+      proxy_hide_header Cache-Control;
+      proxy_hide_header Profile-Title;
+      proxy_hide_header Subscription-Userinfo;
+      {metadata}
+      add_header Cache-Control "private, no-store" always;
+      add_header Referrer-Policy "no-referrer" always;
+    }}""")
+        config_url=f"https://{url_host(domain)}:{exposed}/{collection_secret}/mihomo-provider"
+        # Fetch the provider independently of the group it populates.
+        provider={"type":"http","url":config_url,"proxy":"DIRECT","path":"./providers/"+collection+".yaml","interval":3600}
+        profile={"mixed-port":7890,"allow-lan":False,"mode":"rule","proxy-providers":{"viazen":provider},"proxy-groups":[{"name":"ViaZen","type":"select","use":["viazen"]}],"rules":["MATCH,ViaZen"]}
+        guard.append(f"""location = /{collection_secret}/mihomo {{
+      if ($request_uri != "/{collection_secret}/mihomo") {{ return 404; }}
+      if ($request_method !~ ^(GET|HEAD)$) {{ return 405; }}
+      default_type application/yaml;
+      {metadata}
+      add_header Cache-Control "private, no-store" always;
+      return 200 '{json.dumps(profile,ensure_ascii=True)}';
+    }}""")
+    fed_port=fed_nginx_port()
+    fed_zone="limit_req_zone $binary_remote_addr zone=fed_ip:1m rate=5r/s;" if fed_port else ""
+    fed_location=f"""
+    location ~ ^/_viazen_fed/(join|sync)$ {{
+      if ($request_method != POST) {{ return 405; }}
+      limit_req zone=fed_ip burst=10 nodelay;
+      client_max_body_size 256k;
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_pass http://127.0.0.1:{fed_port};
+      add_header Cache-Control "private, no-store" always;
+    }}""" if fed_port else ""
+    listen=[f"listen {'127.0.0.1' if ip_identity(ip) and ':' in ip else '0.0.0.0'}:{exposed} ssl;"]
+    listen.extend(f"listen [{valid_ip(address,6)}]:{exposed} ssl;" for address in addresses if ":" in address)
+    nginx_config=f"""pid /run/viazen-aggregate.pid;
+error_log /dev/null crit;
+events {{ worker_connections 64; }}
+http {{
+  access_log off;
+  server_tokens off;
+  proxy_buffering off;
+  client_max_body_size 1k;
+  {fed_zone}
+  {origin_geo}
+  server {{
+    {" ".join(listen)}
+    server_name {domain};
+    {origin_acl}
+    ssl_certificate {cert};
+    ssl_certificate_key {key};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    location / {{ return 404; }}
+    {fed_location}
+    {"".join(guard)}
+  }}
+}}
+"""
+    if not before and (UNITS/"viazen-aggregate.service").exists():
+        raise Stop("发现未识别的聚合 HTTPS 服务，已停止。")
+    registry=snapshot_acme_registry()
+    was_running=bool(before) and active("viazen-aggregate.service")
+    try:
+        atomic(cert,blob[0]); atomic(key,blob[1]); atomic(conf,nginx_config)
+        operation([nginx,"-t","-c",conf],name="验证独立 Nginx 配置")
+        if not before:
+            substore_unit("viazen-aggregate.service",f"""[Unit]
+Description=ViaZen read-only HTTPS aggregate
+Requires=viazen-substore.service
+After=viazen-substore.service
+[Service]
+Type=simple
+ExecStart={nginx} -c {conf} -g 'daemon off;'
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+[Install]
+WantedBy=multi-user.target
+""")
+            operation(["systemctl","daemon-reload"])
+            operation(["systemctl","enable","--now","viazen-aggregate.service"])
+        else:
+            if batch is not None and was_running and Path("/run/viazen-aggregate.pid").is_file():
+                reloaded=operation([nginx,"-c",conf,"-s","reload"],check=False)
+                if reloaded.returncode!=0:
+                    operation(["systemctl","restart","viazen-aggregate.service"])
+            else:
+                operation(["systemctl","restart","viazen-aggregate.service"])
+        for _ in range(15):
+            try:
+                readiness({"host":domain},exposed)
+                break
+            except OSError:
+                time.sleep(.2)
+        else:
+            raise Stop("未通过本机 HTTPS 聚合身份验证。")
+        if batch is not None:
+            verify_col=batch_verified[0] if batch_verified else None
+            verify_sec=records[verify_col]["secret"] if verify_col else None
+            checks=[("/api/subs",404)]
+            if verify_sec:
+                checks.extend([("/"+verify_sec+"/uri",200),("/"+verify_sec+"/mihomo",200),
+                               ("/"+verify_sec+"/uri?",404),("/"+verify_sec+"/uri?target=anything",404)])
+                if "sing-box" in records[verify_col].get("formats",[]):
+                    checks.append(("/"+verify_sec+"/sing-box",200))
+        else:
+            checks=[("/"+secret+"/uri",200 if action in ("1","2") else 404),
+                    ("/"+secret+"/mihomo",200 if action in ("1","2") else 404),
+                    ("/"+secret+"/uri?",404),("/"+secret+"/uri?target=anything",404),("/api/subs",404)]
+            if action=="2" and old_secret:
+                checks.append(("/"+old_secret+"/uri",404))
+            if action in ("1","2") and "sing-box" in records[name].get("formats",[]):
+                checks.append(("/"+secret+"/sing-box",200))
+            if plan:
+                checks.extend(("/"+secret+"/"+kind,200) for kind in ("uri-base64","mihomo-provider","substore-json"))
+        if fed_port:
+            checks.append(("/_viazen_fed/sync",405))
+        for route,status in checks:
+            ctx=ssl.create_default_context()
+            with ctx.wrap_socket(socket.create_connection(("127.0.0.1",exposed),timeout=8),server_hostname=domain) as sock:
+                sock.sendall(f"GET {route} HTTP/1.1\r\nHost: {url_host(domain)}:{exposed}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                reply=http.client.HTTPResponse(sock)
+                reply.begin()
+                if reply.status!=status or (status==200 and "no-store" not in (reply.getheader("Cache-Control") or "")):
+                    raise Stop("私密下载和管理路径隔离未通过。")
+                if plan and route.endswith(("/uri-base64","/mihomo-provider","/substore-json")):
+                    public_body=reply.read(8*1024**2+1)
+                    if len(public_body)>8*1024**2:
+                        raise Stop("正式聚合输出超出检查上限。")
+                    try:
+                        if route.endswith("/uri-base64"):
+                            # The fixed V2Ray exporter can leave an empty separator for an omitted protocol.
+                            if b"://" in public_body or not check_uri_body(public_body,allow_empty_lines=True)[0]:
+                                raise ValueError
+                        elif route.endswith("/mihomo-provider"):
+                            if not re.search(br'(?m)^proxies:\s*\n\s*-',public_body):
+                                raise ValueError
+                        else:
+                            nodes=json.loads(public_body)
+                            if not isinstance(nodes,list) or not nodes:
+                                raise ValueError
+                    except ValueError:
+                        raise Stop("正式 HTTPS 聚合正文格式未通过。") from None
+                elif route.endswith("/sing-box"):
+                    try:
+                        config=json.loads(reply.read(8*1024**2+1))
+                        if not config.get("outbounds") or config.get("inbounds")!=[{"type":"mixed","listen":"127.0.0.1","listen_port":2080}]:
+                            raise ValueError
+                    except (AttributeError,ValueError):
+                        raise Stop("实际 HTTPS 响应未返回完整 sing-box 配置。") from None
+        if nets and action in ("1","2"):
+            check_public_subscription(f"https://{domain}:{exposed}/{secret}/uri",edges)
+        elif plan:
+            check_direct_subscription(f"https://{url_host(domain)}:{exposed}/{secret}/uri",addresses)
+        bind_certificate(certificate_source,cert,key,"viazen-aggregate.service",domain,exposed)
+        published={"domain":domain,"port":exposed,"collections":records,"certificate_source":certificate_source,
+                   "origin_nets":nets,"zone":zone,"origin_address":ip}
+        if any(":" in address for address in addresses):
+            published["origin_addresses"]=list(addresses)
+        atomic(SUBSTATE,json.dumps({**state,"publication":published}))
+        state["publication"]=published
+    except (Stop,OSError,ValueError,http.client.HTTPException,KeyboardInterrupt):
+        restore_acme_registry(registry)
+        for path in (conf,cert,key):
+            if path in originals:
+                atomic(path,*originals[path])
+            else:
+                path.unlink(missing_ok=True)
+        if before:
+            operation(["systemctl","restart" if was_running else "stop","viazen-aggregate.service"])
+        else:
+            operation(["systemctl","disable","--now","viazen-aggregate.service"],check=False)
+            (UNITS/"viazen-aggregate.service").unlink(missing_ok=True)
+            operation(["systemctl","daemon-reload"],check=False)
+        raise
+    if not plan and batch is None and action in ("1","2") and confirm("在当前可信终端显示私密聚合地址"):
+        for label in [*formats,*records[name].get("formats",[]),"mihomo"]:
+            print(label,f"https://{url_host(domain)}:{exposed}/{secret}/{label}")
+
+
+def substore_local_bridge(sub,api,*,planned_port=None,source_record=None):
+    if not sub.get("owned") or not STATE.exists() or not active("viazen-substore-guard.service"):
+        raise Stop("同机桥接需要本机受管 Sub-Store 和已有 S-UI。")
+    state=current()
+    if not state.get("public") and state.get("phase")!="跨机恢复待复查":
+        raise Stop("同机桥接需要已通过验证的原生 HTTPS 订阅。")
+    ip_bridge=bool(ip_identity(sub_host(state)))
+    caddy=shutil.which("caddy") if ip_bridge else None
+    if ip_bridge and not caddy and planned_port is not None:
+        caddy=ensure_web_server_binary("caddy",("caddy.service","caddy-api.service"))
+    nginx=shutil.which("nginx")
+    if ip_bridge and not caddy:
+        raise Stop("IP SAN 回源需要系统维护的 Caddy 2。请先准备官方发行版软件包，核对默认服务是否与现有网站冲突。")
+    if not ip_bridge and not nginx:
+        raise Stop("需要系统管理的 Nginx 二进制。")
+    if sub.get("bridge"):
+        raise Stop("已存在同机桥接。本次保留其独立私密地址。")
+    authority=sub_host(state)
+    local_address="::1" if ip_bridge and ip_identity(authority).version==6 else "127.0.0.1"
+    local_family="ip6" if local_address=="::1" else "ip"
+    upstream=state["sub_port"]
+    source_name="vps-local-"+state["label"]
+    if any(item["name"]==source_name for item in api.call("/api/subs")):
+        raise Stop("已有同名来源。")
+    p=planned_port or port(ask("专用回环 HTTPS 桥接端口",24498))
+    if p in used_ports():
+        raise Stop("回环端口已占用。")
+    if planned_port is None and not confirm("只授权本机 Sub-Store 下载当前 S-UI 原生订阅的固定路径"):
+        return
+    subscription(state,state["client_name"])
+    token=secrets.token_urlsafe(34)
+    if source_record:
+        previous=urllib.parse.urlsplit(source_record.get("url",""))
+        match=re.fullmatch(r"/([A-Za-z0-9_-]{32,96})/native",previous.path)
+        if previous.scheme!="https" or not match or previous.query or previous.fragment:
+            raise Stop("包内桥接地址不符合受管私密路径。")
+        token=match[1]
+    original_route=f"/{state['sub_path']}/{urllib.parse.quote(state['client_name'],safe='')}"
+    private_route=f"/{token}/native"
+    local=BASE/"substore-bridge"
+    conf=local/"nginx.conf"
+    hosts_file=local/"hosts"
+    rules=BASE/"substore.nft"
+    old_rules=rules.read_bytes()
+    override=UNITS/"viazen-substore.service.d/61-local-bridge.conf"
+    service=UNITS/"viazen-substore-bridge.service"
+    if override.exists() or service.exists():
+        raise Stop("发现未知同机桥接配置，未覆盖。")
+    filtered=[]
+    for line in Path("/etc/hosts").read_text().splitlines():
+        pre,sep,comment=line.partition("#")
+        parts=pre.split()
+        if len(parts)>1 and authority.lower() in [n.lower() for n in parts[1:]]:
+            parts=[parts[0],*(n for n in parts[1:] if n.lower()!=authority.lower())]
+            if len(parts)>1: filtered.append(" ".join(parts))
+        else:
+            filtered.append(line)
+    if ip_bridge:
+        conf=local/"Caddyfile"
+        atomic(conf,f"""{{
+ admin off
+ auto_https off
+ log {{
+  output discard
+ }}
+}}
+https://:{p} {{
+ bind {local_address}
+ tls {{$CREDENTIALS_DIRECTORY}}/fullchain.pem {{$CREDENTIALS_DIRECTORY}}/privkey.pem
+ @download expression `{{http.request.method}} in ['GET','HEAD'] && {{http.request.uri}} == '{private_route}'`
+ handle @download {{
+  rewrite * {original_route}
+  reverse_proxy https://127.0.0.1:{upstream} {{
+   header_up Host {url_host(authority)}:{upstream}
+   header_up User-Agent ViaZen/1.1.1
+   header_down -Location
+   header_down Cache-Control "private, no-store"
+   transport http {{
+    tls_server_name {authority}
+   }}
+  }}
+ }}
+ respond 404
+}}
+""")
+        launch=f"{caddy} run --config %d/Caddyfile --adapter caddyfile"
+        validation=[caddy,"validate","--config",conf,"--adapter","caddyfile"]
+        bind_hosts=""
+        privileges=f"""DynamicUser=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+PrivateDevices=yes
+LoadCredential=Caddyfile:{conf}
+LoadCredential=fullchain.pem:{CERTS}/fullchain.pem
+LoadCredential=privkey.pem:{CERTS}/privkey.pem"""
+    else:
+        launch=f"{nginx} -c {conf} -g 'daemon off;'"
+        privileges=""
+        validation=[nginx,"-t","-c",conf]
+        bind_hosts=f"BindReadOnlyPaths={hosts_file}:/etc/hosts"
+        atomic(hosts_file,"\n".join([*filtered,"127.0.0.1 "+authority])+"\n",0o644)
+        atomic(conf,f"""pid /run/viazen-substore-bridge.pid;
+error_log /dev/null crit;
+events {{ worker_connections 32; }}
+http {{
+ access_log off;
+ proxy_buffering off;
+ server {{
+  listen 127.0.0.1:{p} ssl;
+  server_name {authority};
+  ssl_certificate {CERTS}/fullchain.pem;
+  ssl_certificate_key {CERTS}/privkey.pem;
+  ssl_protocols TLSv1.2 TLSv1.3;
+  location / {{ return 404; }}
+  location = {private_route} {{
+   if ($args != "") {{ return 404; }}
+   limit_except GET {{ deny all; }}
+   proxy_pass https://127.0.0.1:{upstream}{original_route};
+   proxy_set_header Host {authority}:{upstream};
+   proxy_set_header User-Agent ViaZen/1.1.1;
+   proxy_ssl_name {authority};
+   proxy_ssl_server_name on;
+   proxy_ssl_verify on;
+   # Allow public CA chains with two intermediates while retaining full verification.
+   proxy_ssl_verify_depth 2;
+   proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+   proxy_hide_header Cache-Control;
+   add_header Cache-Control "private, no-store" always;
+  }}
+ }}
+}}
+""")
+    uid=pwd.getpwnam(SUBACCOUNT).pw_uid
+    marker=f"    meta skuid {uid} fib daddr type local drop"
+    rendered=old_rules.decode()
+    if rendered.count(marker)!=1:
+        raise Stop("同机桥接无法确认现有出口阻断位置。")
+    permitted=f'    meta skuid {uid} oifname "lo" {local_family} daddr {local_address} tcp dport {p} accept\n'
+    if ip_bridge:
+        permitted+=f"    meta skuid {uid} ct status dnat ct original {local_family} daddr {authority} {local_family} daddr {local_address} tcp dport {p} accept\n"
+        anchor="table inet viazen_substore {\n"
+        if rendered.count(anchor)!=1:
+            raise Stop("无法确认项目拥有的 Sub-Store 出口表。")
+        rendered=rendered.replace(anchor,anchor+f"""  chain bridge_route {{
+    type nat hook output priority -100; policy accept;
+    meta skuid {uid} {local_family} daddr {authority} tcp dport {p} dnat {local_family} to {local_address}
+  }}
+""")
+    try:
+        atomic(rules,rendered.replace(marker,permitted+marker))
+        operation(["nft","--check","-f",rules])
+        operation(validation,env=dict(os.environ,CREDENTIALS_DIRECTORY=str(CERTS)) if ip_bridge else None)
+        atomic(override,f"""[Service]
+{bind_hosts}
+Environment=NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+""",0o644)
+        atomic(service,f"""[Unit]
+Description=ViaZen exact-path loopback S-UI subscription bridge
+Requires=s-ui.service
+After=s-ui.service
+[Service]
+Type=simple
+ExecStart={launch}
+{privileges}
+RuntimeDirectory=viazen-local-bridge
+RuntimeDirectoryMode=0700
+Environment=HOME=/run/viazen-local-bridge XDG_CONFIG_HOME=/run/viazen-local-bridge XDG_DATA_HOME=/run/viazen-local-bridge
+Restart=on-failure
+StandardOutput=null
+StandardError=null
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target
+""",0o644)
+        operation(["systemctl","daemon-reload"])
+        operation(["systemctl","reload","viazen-substore-guard.service"])
+        operation(["systemctl","enable","--now","viazen-substore-bridge.service"])
+        operation(["systemctl","restart","viazen-substore.service"])
+        def bridge_probe(path):
+            with ssl.create_default_context().wrap_socket(socket.create_connection((local_address,p),timeout=6), server_hostname=authority) as sock:
+                sock.sendall(f"GET {path} HTTP/1.1\r\nHost: {url_host(authority)}\r\nConnection: close\r\n\r\n".encode())
+                reply=http.client.HTTPResponse(sock)
+                reply.begin()
+                return reply.status
+        for attempt in range(25):
+            try:
+                status=bridge_probe(private_route)
+                break
+            except ConnectionRefusedError:
+                if attempt==24:
+                    raise Stop("同机桥接服务未在规定时间内开始监听。") from None
+                time.sleep(.3)
+        if status!=200 or bridge_probe("/api")!=404 or bridge_probe(private_route+"?target=x")!=404:
+            raise Stop("桥接精确路径未通过验证。")
+        source={"noFlow":True,"process":[{"type":"Script Operator","args":{"mode":"script","content":SUB_NATIVE_NAIVE}}],
+                **(source_record or {}),"name":source_name,"source":"remote","noCache":True,
+                "url":f"https://{url_host(authority)}:{p}{private_route}"}
+        api.wait_until_ready()
+        api.call("/api/subs","POST",source)
+        try:
+            result=api.call(f"/download/{source_name}/JSON?noCache=true&noFlow=true",raw=True)
+            actual=api.call("/api/sub/"+source_name)
+            if not json.loads(result) or actual.get("process")!=source["process"] or actual.get("noCache") is not True:
+                raise Stop("官方聚合实例未返回任何同机节点。")
+        except (Stop,ValueError):
+            api.call("/api/sub/"+source_name,"DELETE")
+            raise Stop("同机来源未通过实际聚合验证。") from None
+        sub["bridge"]={"port":p,"source":source_name,"domain":authority}
+        atomic(SUBSTATE,json.dumps(sub))
+    except (Stop,OSError):
+        operation(["systemctl","disable","--now","viazen-substore-bridge.service"],check=False)
+        override.unlink(missing_ok=True)
+        service.unlink(missing_ok=True)
+        atomic(rules,old_rules)
+        operation(["systemctl","daemon-reload"],check=False)
+        operation(["systemctl","reload","viazen-substore-guard.service"],check=False)
+        operation(["systemctl","restart","viazen-substore.service"],check=False)
+        raise
+    print("同机原生订阅已在官方 Sub-Store 实际返回。集合菜单可选择此来源。")
+
+
+def aggregate_url(publication,name,kind="uri-base64"):
+    item=publication["collections"][name]
+    return f"https://{url_host(publication['domain'])}:{publication['port']}/{item['secret']}/{kind}"
+
+
+def refresh_local_source(sub,api,state):
+    bridge=sub.get("bridge",{})
+    source="vps-local-"+state["label"]
+    if (not sub.get("owned") or bridge.get("source")!=source or bridge.get("domain")!=sub_host(state) or
+            not active("viazen-substore-bridge.service") or not active("viazen-substore-guard.service")):
+        raise Stop("未发现与当前 S-UI 相符的运行中受管聚合桥接。")
+    path="/api/sub/"+source
+    before=api.call(path)
+    parsed=urllib.parse.urlsplit(before.get("url",""))
+    if (before.get("source")!="remote" or parsed.scheme!="https" or parsed.hostname!=bridge["domain"] or
+            parsed.port!=bridge["port"] or parsed.username or parsed.password or parsed.query or parsed.fragment or
+            not re.fullmatch(r"/[A-Za-z0-9_-]+/native",parsed.path)):
+        raise Stop("同名来源与受管桥接不一致，保留当前来源。")
+    if before.get("noCache") is not True:
+        api.call(path,"PATCH",{"noCache":True})
+    actual=api.call(path)
+    if actual.get("noCache") is not True or any(actual.get(key)!=before.get(key) for key in ("source","url","process")):
+        raise Stop("同机来源刷新设置未通过官方回读。")
+    return source
+
+
+def has_naive_operator(process):
+    for item in process or []:
+        if not isinstance(item,dict) or item.get("type")!="Script Operator":
+            continue
+        content=(item.get("args") or {}).get("content","")
+        if content==SUB_NATIVE_NAIVE or ("naive+https://" in content and "http2://" in content):
+            return True
+    return False
+
+
+def is_viazen_managed_vps_source(record,sub_state=None):
+    if not isinstance(record,dict) or record.get("source")!="remote":
+        return False,"non-remote"
+    name=record.get("name","")
+    sub_info=sub_state if isinstance(sub_state,dict) else (json.loads(SUBSTATE.read_text()) if SUBSTATE.is_file() else {})
+    if name and name==sub_info.get("bridge",{}).get("source"):
+        return True,"bridge"
+    if name and name in set(sub_info.get("managed_vps_sources") or []):
+        return True,"registered"
+    if not name.startswith("vps-"):
+        return False,"non-vps"
+    # Legacy pre-tracking ViaZen self-hosted VPS source signature: noFlow=True, clean HTTPS URL, no custom foreign UA.
+    parsed=urllib.parse.urlsplit(str(record.get("url") or ""))
+    if (record.get("noFlow") is not True or record.get("ua") not in ("",None,"ViaZen/1.1.1") or
+            parsed.scheme!="https" or not parsed.hostname or parsed.username or parsed.password or
+            parsed.query or parsed.fragment or len(parsed.path)<2):
+        return False,"unmanaged"
+    return True,"legacy-viazen"
+
+
+def upgrade_substore_sources(api,sub_state=None):
+    upgraded=[]
+    skipped=[]
+    unmanaged=[]
+    applied=[]
+    try:
+        for row in api.call("/api/subs"):
+            name=row.get("name","")
+            if row.get("source")!="remote":
+                continue
+            path="/api/sub/"+urllib.parse.quote(name,safe="")
+            before=api.call(path)
+            managed,kind=is_viazen_managed_vps_source(before,sub_state)
+            if not managed:
+                if name.startswith("vps-"):
+                    unmanaged.append(name)
+                continue
+            existing_process=list(before.get("process") or [])
+            patch={}
+            if not has_naive_operator(existing_process):
+                patch["process"]=[*existing_process,{"type":"Script Operator","args":{"mode":"script","content":SUB_NATIVE_NAIVE}}]
+            if kind!="bridge" and not name.startswith("vps-local-") and not before.get("ua"):
+                patch["ua"]="ViaZen/1.1.1"
+            if not patch:
+                skipped.append(name)
+                continue
+            orig_snapshot={"process":existing_process}
+            if "ua" in patch:
+                orig_snapshot["ua"]=before.get("ua","")
+            api.call(path,"PATCH",patch)
+            applied.append((path,name,orig_snapshot))
+            actual=api.call(path)
+            actual_proc=list(actual.get("process") or [])
+            if (actual.get("source")!=before.get("source") or actual.get("url")!=before.get("url") or
+                    actual.get("noCache")!=before.get("noCache") or actual.get("noFlow")!=before.get("noFlow") or
+                    not has_naive_operator(actual_proc) or actual_proc[:len(existing_process)]!=existing_process):
+                raise Stop(f"受管自建来源 {name} 继承 Naive 转换未通过回读或原有配置发生偏移。")
+            upgraded.append(name)
+    except (Stop,OSError,ValueError,http.client.HTTPException,KeyboardInterrupt) as err:
+        rollback_failed=[]
+        for rpath,rname,rsnap in reversed(applied):
+            try:
+                api.call(rpath,"PATCH",rsnap)
+            except (Stop,OSError,ValueError,http.client.HTTPException):
+                rollback_failed.append(rname)
+        if rollback_failed:
+            raise Stop(f"受管自建来源升级中断且部分回退失败（未还原：{','.join(rollback_failed)}，可重新运行续接）：{err}") from None
+        raise Stop(f"受管自建来源升级中断，已还原本次已修改来源：{err}") from None
+    return upgraded,skipped,unmanaged
+
+
+def automatic_aggregate(state,plan,dns_token):
+    sub=json.loads(SUBSTATE.read_text())
+    if not sub.get("owned") or not active("viazen-substore-guard.service"):
+        raise Stop("正式聚合仅适用于已验证的本机受管 Sub-Store。")
+    ensure_nginx()
+    api=SubStore(sub)
+    if not sub.get("bridge"):
+        substore_local_bridge(sub,api,planned_port=plan["bridge_port"])
+    source=refresh_local_source(sub,api,state)
+    name=plan["collection"]
+    if any(row["name"]==name for row in api.call("/api/collections")):
+        if api.call("/api/collection/"+name).get("subscriptions")!=[source]:
+            raise Stop("已有同名集合的来源不同，保留现有集合。")
+    else:
+        save_sub_collection(api,name,[source])
+    raw=api.call(f"/download/collection/{name}/JSON?noCache=true&noFlow=true",raw=True)
+    nodes=json.loads(raw)
+    if not isinstance(nodes,list) or not nodes:
+        raise Stop("正式集合的实时刷新未返回节点。")
+    substore_publish(sub,api,plan=plan,dns_token=dns_token)
+    print("正式聚合 HTTPS 已核验。官方集合实时刷新",len(nodes),"条。")
+
+
+def published_aggregate(plan):
+    if not SUBSTATE.is_file() or not active("viazen-aggregate.service") or not active("viazen-substore-bridge.service"):
+        return None
+    publication=json.loads(SUBSTATE.read_text()).get("publication",{})
+    if (publication.get("domain"),publication.get("port"))!=(plan["host"],plan["port"]):
+        return None
+    if ipv6_enabled(plan) and tuple(publication.get("origin_addresses",[]))!=selected_addresses(plan):
+        return None
+    if publication.get("collections",{}).get(plan["collection"],{}).get("enabled"):
+        return publication
+    return None
+
+
+def show_aggregate(publication,name):
+    formats=publication["collections"][name].get("formats",[])
+    unavailable=""
+    try:
+        aggregate_qr_tools()
+    except (Stop,OSError):
+        unavailable="发行版 qrencode 安装失败或软件源不可用，请复制上方完整订阅地址。"
+    display_share("正式聚合 Base64 HTTPS 下载",aggregate_url(publication,name),qr=True,qr_unavailable=unavailable)
+    for kind in dict.fromkeys(("uri","mihomo","mihomo-provider","substore-json",*formats)):
+        display_share("正式聚合 "+kind,aggregate_url(publication,name,kind))
+
+
+def aggregate_qr_tools():
+    if not shutil.which("qrencode"):
+        operation(["apt-get","-o","DPkg::Lock::Timeout=120","install","-y","--no-install-recommends","qrencode"],
+                  timeout=240,name="安装发行版二维码编码器")
+        if not shutil.which("qrencode"):
+            raise Stop("安装后未找到发行版 qrencode。")
+
+
+STORE_ADMIN_SERVICE="viazen-substore-admin.service"
+STORE_ADMIN_PASSWORD=Path("/run/viazen-store-secret/password")
+STORE_FRONTEND_CHUNK="/chunks/main-b92f5609.js"
+STORE_COPY_PREFIX="Ve=()=>c(this,null,function*(){var e;"
+STORE_COPY_ACTION='if(window.location.protocol==="https:"&&new URL(L.value,window.location.href).origin===window.location.origin)return Me();'
+
+
+def check_store_admin_prereqs(nginx):
+    capabilities=operation([nginx,"-V"])
+    if b"--with-http_sub_module" not in capabilities.stderr+capabilities.stdout:
+        raise Stop("当前 Nginx 缺少 http_sub_module，无法安全应用 Sub-Store 复制按钮补丁，已保留原配置。")
+    chunk=SUBROOT/"web"/STORE_FRONTEND_CHUNK.lstrip("/")
+    if chunk.is_symlink() or not chunk.is_file():
+        raise Stop("未找到固定 Sub-Store 前端资源文件，无法安全应用复制按钮补丁，已保留原配置。")
+    marker=(STORE_COPY_PREFIX+"const t=").encode()
+    if chunk.read_bytes().count(marker)!=1:
+        raise Stop("固定 Sub-Store 前端资源与复制按钮补丁锚点不匹配，已保留原配置。")
+
+
+def store_admin_ipv6_ready(state,domain,*,existing_conf=b"",network=None):
+    if network:
+        if state and not ipv4_enabled(state):
+            return False,"纯 IPv6 主机不支持 IPv4 来源白名单，请改用独立密码或 SSH 管理。"
+        return False,"来源白名单仅支持 IPv4 范围，管理入口保持 IPv4 监听与 IPv6 防火墙拦截。"
+    if not state or not ipv6_enabled(state):
+        return False,""
+    addr6=state_ipv6(state)
+    addr6_obj=ip_identity(addr6)
+    if not addr6_obj or addr6_obj.version!=6 or not addr6_obj.is_global:
+        return False,"本机登记的 IPv6 地址不是有效公网地址，管理入口保持 IPv4 监听与 IPv6 防火墙拦截。"
+    host_v6={ip_identity(x).compressed for x in public_ipv6_candidates() if ip_identity(x) and ip_identity(x).version==6}
+    if addr6 not in host_v6:
+        return False,"本机未检测到匹配的公网 IPv6 地址，管理入口无法启用 IPv6 监听。"
+    dom_ip=ip_identity(domain)
+    if dom_ip:
+        if dom_ip.version!=6:
+            return False,""
+        if dom_ip.compressed!=addr6:
+            return False,f"管理入口 IPv6 地址（{dom_ip.compressed}）与本机登记公网 IPv6（{addr6}）不匹配，已拒绝启用 IPv6 监听。"
+        return True,""
+    dns_ips=(verify_direct_dns(domain,selected_addresses(state)) if SMART_DNS is not None and
+             domain in SMART_DNS.records else dns_addresses(domain))
+    dns_v6={ip_identity(x).compressed for x in dns_ips if ip_identity(x) and ip_identity(x).version==6}
+    if not dns_v6:
+        return False,"管理域名尚未配置 AAAA 记录，当前无法启用 IPv6 监听；配置匹配 AAAA 后可重跑 05 → 10 → 1 启用。"
+    if dns_v6!={addr6}:
+        return False,f"管理域名 AAAA 记录（{', '.join(sorted(dns_v6))}）与本机公网 IPv6（{addr6}）不匹配，已拒绝启用 IPv6 监听并保持 IPv6 防火墙拦截。"
+    return True,""
+
+
+def store_admin_host(state):
+    zone=state.get("zone","")
+    if not zone:
+        return valid_ip(state["address"])
+    domain=host(f"store-{state['label']}.{zone}")
+    reserved={state["domain"],sub_host(state),state.get("native_admin",{}).get("host"),
+              state.get("remote_panel",{}).get("domain"),(state.get("wizard",{}).get("admin") or {}).get("host"),
+              *(entry["host"] for entry in state.get("ingress",{}).values())}
+    if domain in reserved:
+        raise Stop("Sub-Store 管理域名与已有入口冲突。请保留 SSH 管理。")
+    return domain
+
+
+def store_admin_choice(taken,*,pure_ipv6=False):
+    prompt="Sub-Store 管理：1 HTTPS 独立密码；3 仅 SSH" if pure_ipv6 else "Sub-Store 管理：1 HTTPS 独立密码；2 HTTPS 密码及来源白名单；3 仅 SSH"
+    choice=ask(prompt,1)
+    if choice=="3":
+        return None
+    if choice=="2" and pure_ipv6:
+        raise Stop("纯 IPv6 主机不支持 IPv4 来源白名单，请选择 1 独立密码或 3 仅 SSH。")
+    if choice not in ("1","2"):
+        raise Stop("Sub-Store 管理模式无效。")
+    p=port(ask("独立 HTTPS 管理 TCP 端口",next((n for n in range(24499,24599) if n not in taken),None)))
+    if p in taken:
+        raise Stop("所选端口已占用或保留。")
+    network=None
+    if choice=="2":
+        try:
+            allowed=ipaddress.IPv4Network(ask("允许访问的公网 IPv4 或 CIDR"),strict=False)
+        except ValueError:
+            raise Stop("请输入有效的 IPv4 地址或 CIDR。") from None
+        if not allowed.network_address.is_global or not allowed.broadcast_address.is_global or allowed.prefixlen<8:
+            raise Stop("请选择明确的公网 IPv4 来源范围。动态 IP 可使用密码模式或 SSH。")
+        network=str(allowed)
+    return {"port":p,"network":network}
+
+
+def nginx_http2_mode(nginx_bin=None):
+    binary=nginx_bin or shutil.which("nginx")
+    if not binary:
+        return ""
+    try:
+        res=subprocess.run([binary,"-V"],capture_output=True,text=True,timeout=5)
+        info=(res.stderr or "")+(res.stdout or "")
+    except (OSError,subprocess.SubprocessError):
+        return ""
+    if "--with-http_v2_module" not in info:
+        return ""
+    ver=re.search(r"nginx/(\d+)\.(\d+)\.(\d+)",info)
+    if ver and tuple(map(int,ver.groups()))>=(1,25,1):
+        return "directive"
+    return "listen"
+
+
+def store_admin_config(domain,p,network,backend,chain,key,auth,*,ipv6=False,ipv4=True,http2_mode=None,browser_compat=True):
+    authority=url_host(domain)
+    origin=f"https://{authority}:{p}"
+    source_acl=f"allow 127.0.0.1;\n      allow ::1;\n      allow {network};\n      deny all;" if network else ""
+    h2=(nginx_http2_mode() if http2_mode is None else http2_mode) if browser_compat else ""
+    h2_flag=" http2" if h2=="listen" else ""
+    h2_dir="    http2 on;\n" if h2=="directive" else ""
+    listen4=f"listen {'0.0.0.0' if ipv4 else '127.0.0.1'}:{p} ssl{h2_flag};"
+    listen6=f"listen [::]:{p} ssl{h2_flag} ipv6only=on;" if ipv6 else ""
+    host_header=re.escape(authority)+f":{p}"
+    index_encoding='    / "";\n    /index.html "";\n' if browser_compat else ""
+    manifest_filters="""      sub_filter '<link rel="manifest" href="/manifests.json" />' '<link rel="manifest" crossorigin="use-credentials" href="/manifests.json" />';
+      sub_filter '<link rel="manifest" href="/manifest.webmanifest">' '<link rel="manifest" crossorigin="use-credentials" href="/manifest.webmanifest">';
+""" if browser_compat else ""
+    return f"""user www-data;
+pid /run/viazen-substore-admin.pid;
+error_log /dev/null crit;
+events {{ worker_connections {256 if browser_compat else 64}; }}
+http {{
+  access_log off;
+  server_tokens off;
+  map_hash_bucket_size 512;
+  limit_req_zone $binary_remote_addr zone=store_ip:1m rate=5r/s;
+  limit_req_zone $server_name zone=store_total:1m rate=20r/s;
+  limit_req_zone $binary_remote_addr zone=store_share_ip:1m rate=5r/s;
+  limit_req_zone $server_name zone=store_share_total:1m rate=20r/s;
+  limit_req_status 429;
+  map $uri $store_admin_accept_encoding {{
+    default $http_accept_encoding;
+{index_encoding}    {STORE_FRONTEND_CHUNK} "";
+  }}
+  map "$request_method:$http_origin" $store_method_allowed {{
+    default 0;
+    ~^(GET|HEAD):$ 1;
+    "GET:{origin}" 1;
+    "HEAD:{origin}" 1;
+    "POST:{origin}" 1;
+    "PUT:{origin}" 1;
+    "PATCH:{origin}" 1;
+    "DELETE:{origin}" 1;
+  }}
+  server {{
+    {listen4}
+    {listen6}
+{h2_dir}    server_name "{authority}";
+    ssl_certificate {chain};
+    ssl_certificate_key {key};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    if ($http_host !~* "^{host_header}$") {{ return 421; }}
+    # The offline precache of the pinned frontend queues dozens of requests on
+    # the authenticated origin. Keep its browser management online and its
+    # existing rate limits intact.
+    location = /sw.js {{
+      add_header Cache-Control "no-store" always;
+      return 404;
+    }}
+    location = /share {{ return 404; }}
+    location ^~ /share/ {{
+      if ($request_uri !~ "^/share/(sub|col)/") {{ return 404; }}
+      if ($request_method !~ ^(GET|HEAD)$) {{ return 405; }}
+      limit_req zone=store_share_ip burst=20 nodelay;
+      limit_req zone=store_share_total burst=40 nodelay;
+      proxy_pass_request_headers off;
+      proxy_pass_request_body off;
+      proxy_set_header Content-Length "";
+      proxy_set_header User-Agent $http_user_agent;
+      proxy_set_header Accept $http_accept;
+      proxy_hide_header Cache-Control;
+      proxy_hide_header Access-Control-Allow-Origin;
+      proxy_hide_header Access-Control-Allow-Credentials;
+      add_header Cache-Control "private, no-store" always;
+      add_header Referrer-Policy "no-referrer" always;
+      add_header X-Content-Type-Options nosniff always;
+      proxy_pass http://127.0.0.1:{backend};
+    }}
+    location / {{
+      if ($request_uri ~ "^/share/") {{ return 404; }}
+      if ($http_sec_fetch_site ~ "^(same-site|cross-site)$") {{ return 403; }}
+      if ($store_method_allowed = 0) {{ return 403; }}
+      satisfy all;
+      {source_acl}
+      auth_basic "ViaZen Sub-Store";
+      auth_basic_user_file {auth};
+      # Preserve the old immediate allowances and rates. Queue a bounded
+      # excess so loading an editor beside API refreshes does not drop chunks.
+      limit_req zone=store_ip burst=72 delay=40;
+      limit_req zone=store_total burst=112 delay=80;
+      add_header X-Frame-Options DENY always;
+      add_header Referrer-Policy no-referrer always;
+      add_header Cache-Control no-store always;
+      proxy_hide_header Access-Control-Allow-Origin;
+      proxy_hide_header Access-Control-Allow-Credentials;
+      proxy_set_header Host $http_host;
+      proxy_set_header X-Forwarded-Proto https;
+      proxy_set_header X-Forwarded-Host "";
+      proxy_set_header X-Forwarded-For $remote_addr;
+      proxy_set_header Authorization "";
+      proxy_set_header Accept-Encoding $store_admin_accept_encoding;
+      sub_filter_types application/javascript text/javascript;
+      sub_filter '{STORE_COPY_PREFIX}const t=' '{STORE_COPY_PREFIX}{STORE_COPY_ACTION}const t=';
+{manifest_filters}      # The map enforces the public origin. The loopback API keeps its default CORS policy.
+      proxy_set_header Origin "";
+      proxy_pass http://127.0.0.1:{backend};
+    }}
+  }}
+}}
+"""
+
+
+def store_admin_alpn(domain,p,addr="127.0.0.1"):
+    ctx=ssl.create_default_context()
+    ctx.set_alpn_protocols(["h2","http/1.1"])
+    with socket.create_connection((addr,p),timeout=5) as raw:
+        with ctx.wrap_socket(raw,server_hostname=domain) as channel:
+            return channel.selected_alpn_protocol() or "http/1.1"
+
+
+def _store_admin_raw_request(domain,p,method,path,extra=None,*,addr="127.0.0.1"):
+    ctx=ssl.create_default_context()
+    with socket.create_connection((addr,p),timeout=5) as raw:
+        with ctx.wrap_socket(raw,server_hostname=domain) as conn:
+            headers={"Host":f"{url_host(domain)}:{p}","Connection":"close","Content-Length":"0",**(extra or {})}
+            request=f"{method} {path} HTTP/1.1\r\n"+"".join(f"{k}: {v}\r\n" for k,v in headers.items())
+            conn.sendall((request+"\r\n").encode("ascii"))
+            with contextlib.closing(http.client.HTTPResponse(conn,method=method)) as reply:
+                reply.begin()
+                body=reply.read(2*1024**2)
+                return reply.status,{k.lower():v for k,v in reply.getheaders()},body
+
+
+def check_store_browser_environment(body):
+    try:
+        payload=json.loads(body)
+        if payload["status"]=="success" and payload["data"]["backend"]:
+            return
+    except (TypeError,ValueError,KeyError):
+        pass
+    raise Stop("Sub-Store 后台初始化请求未返回官方环境信息。")
+
+
+def _store_admin_ephemeral_frontend_probe(domain,sub,nginx,chain,key):
+    with tempfile.TemporaryDirectory(prefix="viazen-store-probe-",dir="/run") as folder:
+        work=Path(folder)
+        work.chmod(0o755)
+        tmp_password,tmp_auth=nginx_auth(work/"auth","viazen-store")
+        with socket.socket() as selector:
+            selector.bind(("127.0.0.1",0))
+            tmp_port=selector.getsockname()[1]
+        tmp_conf=work/"nginx.conf"
+        cfg=store_admin_config(domain,tmp_port,None,sub["port"],chain,key,tmp_auth,ipv6=False,ipv4=False)
+        cfg=cfg.replace("/run/viazen-substore-admin.pid",str(work/"nginx.pid"))
+        atomic(tmp_conf,cfg)
+        operation([nginx,"-t","-c",tmp_conf],name="核验临时受控回环前端探针配置")
+        proc=subprocess.Popen([nginx,"-c",tmp_conf,"-g","daemon off;"],
+                              stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:
+            token=base64.b64encode(("viazen-store:"+tmp_password).encode()).decode()
+            auth_hdr={"Authorization":"Basic "+token}
+            api_path=f"/{sub['prefix']}/api/subs"
+            env_path=f"/{sub['prefix']}/api/utils/env"
+            for attempt in range(20):
+                try:
+                    if _store_admin_raw_request(domain,tmp_port,"GET","/")[0]==401:
+                        break
+                except OSError:
+                    if attempt==19:
+                        raise Stop("临时受控回环前端探针未就绪。") from None
+                    time.sleep(.15)
+            for path in ("/","/manifests.json",api_path,STORE_FRONTEND_CHUNK,env_path):
+                status,_,body=_store_admin_raw_request(domain,tmp_port,"GET",path,{**auth_hdr,"Sec-Fetch-Site":"same-origin"})
+                if status!=200:
+                    raise Stop(f"临时受控回环复验 {path} 未返回 200。")
+                if path=="/" and body.count(b'crossorigin="use-credentials" href="/manifest')!=2:
+                    raise Stop("官方前端 Manifest 未按预期携带管理凭据。")
+                if path==STORE_FRONTEND_CHUNK and STORE_COPY_ACTION.encode() not in body:
+                    raise Stop("官方前端复制按钮未接入订阅分享（受控回环复验未命中）。")
+                if path==env_path:
+                    check_store_browser_environment(body)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
+def _store_admin_positive_share_probe(domain,p,sub):
+    api=SubStore(sub)
+    prior_remnants=[]
+    try:
+        prior_remnants=sorted({
+            *(r.get("name","") for r in api.call("/api/subs") if str(r.get("name","")).startswith("viazen-probe-")),
+            *(r.get("name","") for r in api.call("/api/collections") if str(r.get("name","")).startswith("viazen-probe-")),
+        })
+    except (Stop,OSError,ValueError,http.client.HTTPException):
+        prior_remnants=[]
+    tag="viazen-probe-"+secrets.token_hex(4)
+    src_vless=tag+"-vless"
+    src_naive=tag+"-naive"
+    col_name=tag+"-col"
+    vless_uri=(f"vless://b38f0c01-fd33-49df-a6c9-a9bdf1bfd639@probe.example.test:4443"
+               f"?security=tls&type=ws&path=%2Fprobe#{tag}")
+    naive_json=json.dumps({"name":tag+"-n","type":"naive","server":"naive.example.test","port":443,
+                           "username":"probe","password":"probe","sni":"naive.example.test"})
+    created_subs=[]
+    created_col=False
+    tok_created=""
+    tok_revoked=False
+    primary_err=None
+    try:
+        api.call("/api/subs","POST",{"name":src_vless,"source":"local","content":vless_uri})
+        created_subs.append(src_vless)
+        api.call("/api/subs","POST",{"name":src_naive,"source":"local","content":naive_json})
+        created_subs.append(src_naive)
+        save_sub_collection(api,col_name,[src_vless,src_naive])
+        created_col=True
+        tok_created=api.call("/api/token","POST",{"payload":{"type":"col","name":col_name},"options":{}})["token"]
+        share_path=f"/share/col/{col_name}?token={tok_created}"
+        # 1. Cross-site V2Ray GET: must return 200, private no-store, non-HTML, zero blank lines after Base64 decode
+        st,hdrs,body=_store_admin_raw_request(domain,p,"GET",share_path,
+                                              {"Sec-Fetch-Site":"cross-site","User-Agent":"v2rayNG/2.1"})
+        if (st!=200 or "private, no-store" not in hdrs.get("cache-control","") or
+                "text/html" in hdrs.get("content-type","")):
+            raise Stop("有效官方分享 V2Ray 正向自检未通过（状态码或响应头异常）。")
+        try:
+            decoded=base64.b64decode(body.strip(),validate=True).decode()
+        except Exception:
+            raise Stop("有效官方分享 V2Ray 正文 Base64 解码失败。") from None
+        lines=decoded.split("\n")
+        if len(lines)!=1 or not lines[0].startswith("vless://") or "probe.example.test" not in lines[0]:
+            raise Stop("有效官方分享 V2Ray 正文节点数异常或含空行。")
+        # 2. HEAD semantics: 200, no body, private no-store
+        st_h,hdrs_h,body_h=_store_admin_raw_request(domain,p,"HEAD",share_path)
+        if st_h!=200 or body_h!=b"" or "private, no-store" not in hdrs_h.get("cache-control",""):
+            raise Stop("有效官方分享 HEAD 正向自检未通过。")
+        # 3. Clash Verge default full profile vs explicit ClashMeta Provider
+        st_v,_,body_v=_store_admin_raw_request(domain,p,"GET",share_path,{"User-Agent":"clash-verge/v2.5.10"})
+        st_m,_,body_m=_store_admin_raw_request(domain,p,"GET",share_path+"&target=ClashMeta",{"User-Agent":"clash-verge/v2.5.10"})
+        if (st_v!=200 or st_m!=200 or not body_m.startswith(b"proxies:") or b"proxy-groups:" in body_m or
+                not body_v.startswith(b"proxies:") or b"proxy-groups:" not in body_v or b"MATCH,ViaZen" not in body_v):
+            raise Stop("有效官方分享 Clash Verge 完整配置与 Provider 区分自检未通过。")
+        # 4. Revoke token and verify immediate 404
+        api.call(f"/api/token/{tok_created}?type=col&name={col_name}","DELETE")
+        tok_revoked=True
+        st_rev,_,_=_store_admin_raw_request(domain,p,"GET",share_path)
+        if st_rev!=404:
+            raise Stop("撤销临时分享 Token 后未立即拒绝访问。")
+    except BaseException as err:
+        primary_err=err
+        raise
+    finally:
+        cleanup_errors=[]
+        if tok_created and not tok_revoked:
+            try:
+                api.call(f"/api/token/{tok_created}?type=col&name={col_name}","DELETE")
+                tok_revoked=True
+            except (Stop,OSError,ValueError,http.client.HTTPException):
+                cleanup_errors.append(f"临时分享令牌撤销失败（集合 {col_name}）")
+        if created_col:
+            try:
+                api.call(f"/api/collection/{col_name}","DELETE")
+            except (Stop,OSError,ValueError,http.client.HTTPException):
+                cleanup_errors.append(f"临时集合 {col_name} 删除失败")
+        for src in reversed(created_subs):
+            try:
+                api.call(f"/api/sub/{src}","DELETE")
+            except (Stop,OSError,ValueError,http.client.HTTPException):
+                cleanup_errors.append(f"临时来源 {src} 删除失败")
+        if tok_created:
+            try:
+                st_post,_,_=_store_admin_raw_request(domain,p,"GET",f"/share/col/{col_name}?token={tok_created}")
+                if st_post!=404:
+                    cleanup_errors.append(f"临时分享令牌撤销后回检返回 HTTP {st_post}（预期 404）")
+            except (Stop,OSError,ValueError,http.client.HTTPException):
+                cleanup_errors.append("临时分享令牌失效回检失败")
+        if created_subs or created_col or tok_created:
+            try:
+                rem_subs=[s for s in created_subs if any(r.get("name")==s for r in api.call("/api/subs"))]
+                if rem_subs:
+                    cleanup_errors.append("回读仍存在临时来源：" + ",".join(rem_subs))
+                if created_col and any(r.get("name")==col_name for r in api.call("/api/collections")):
+                    cleanup_errors.append(f"回读仍存在临时集合：{col_name}")
+                if tok_created and any((t.get("payload") or {}).get("name")==col_name for t in api.call("/api/tokens")):
+                    cleanup_errors.append(f"回读仍存在临时集合 {col_name} 的分享令牌")
+            except (Stop,OSError,ValueError,http.client.HTTPException):
+                cleanup_errors.append(f"清理后 Sub-Store 状态回读失败（临时前缀 {tag}）")
+        if cleanup_errors:
+            summary="；".join(dict.fromkeys(cleanup_errors))
+            note=f"正向分享临时测试数据未确认清零（前缀 {tag}，未触碰用户原有数据，请在 Sub-Store 核对并手动删除残留）：{summary}"
+            if primary_err is not None:
+                raise Stop(f"{primary_err}；另：{note}") from None
+            raise Stop(note)
+    return {"passed":True,"cleanup_verified":True,"token_revoked_verified":True,"tag":tag,"prior_probe_remnants":prior_remnants}
+
+
+def store_admin_https_probe(domain,p,sub,password=None,*,nginx=None,chain=None,key=None,positive_share=True):
+    token=base64.b64encode(("viazen-store:"+password).encode()).decode() if password else ""
+    api_path=f"/{sub['prefix']}/api/subs"
+    env_path=f"/{sub['prefix']}/api/utils/env"
+    denied_share="/share/col/viazen-health-check?token="+secrets.token_urlsafe(18)
+    checks=[
+        ("GET","/",{},401),
+        ("GET","/manifests.json",{},401),
+        ("GET","/manifest.webmanifest",{},401),
+        ("GET","/sw.js",{},404),
+        ("GET",api_path,{},401),
+        ("GET",env_path,{},401),
+        ("GET",STORE_FRONTEND_CHUNK,{},401),
+        ("GET",api_path,{"Authorization":"Basic invalid"},401),
+        ("GET",api_path,{"Sec-Fetch-Site":"cross-site"},403),
+        ("POST",api_path,{"Origin":"https://invalid.example"},403),
+        ("GET",denied_share,{"Sec-Fetch-Site":"cross-site"},404),
+        ("HEAD",denied_share,{},404),
+        ("GET","/share/col/viazen-health-check",{},404),
+        ("POST",denied_share,{},405),
+    ]
+    if password:
+        checks.extend(("GET",path,{"Authorization":"Basic "+token,"Sec-Fetch-Site":"same-origin"},200)
+                      for path in ("/","/manifests.json",api_path,STORE_FRONTEND_CHUNK,env_path))
+    for method,path,extra,expected in checks:
+        status,hdrs,body=_store_admin_raw_request(domain,p,method,path,extra)
+        if (status!=expected or path.startswith("/share/") and
+                "private, no-store" not in hdrs.get("cache-control","")):
+            raise Stop("Sub-Store HTTPS 的管理认证或分享路径隔离复验失败。")
+        if expected==200 and path==STORE_FRONTEND_CHUNK and STORE_COPY_ACTION.encode() not in body:
+            raise Stop("官方前端复制按钮未接入订阅分享。")
+        if expected==200 and path=="/" and body.count(b'crossorigin="use-credentials" href="/manifest')!=2:
+            raise Stop("官方前端 Manifest 未按预期携带管理凭据。")
+        if expected==200 and path==env_path:
+            check_store_browser_environment(body)
+    pos_info=_store_admin_positive_share_probe(domain,p,sub) if positive_share else None
+    ephemeral_ok=False
+    auth_mode="live-password"
+    if not password:
+        if nginx and chain and key:
+            _store_admin_ephemeral_frontend_probe(domain,sub,nginx,chain,key)
+            ephemeral_ok=True
+            auth_mode="ephemeral-loopback-probe"
+        else:
+            auth_mode="unauthenticated-only"
+    return {
+        "auth_mode":auth_mode,
+        "live_unauth_isolation_verified":True,
+        "live_positive_share_verified":bool(pos_info and pos_info.get("passed")),
+        "live_positive_share_cleanup_verified":bool(pos_info and pos_info.get("cleanup_verified")),
+        "live_auth_frontend_verified":bool(password),
+        "ephemeral_frontend_probe_verified":ephemeral_ok,
+        "frontend_verified":bool(password),
+        "real_browser_verified":False,
+        "public_reachability_verified":False,
+        "prior_probe_remnants":(pos_info or {}).get("prior_probe_remnants",[]),
+    }
+
+
+@contextlib.contextmanager
+def store_share_runtime(sub, *, restore=False):
+    live=SUBROOT/"sub-store.bundle.js"
+    original=SUBROOT/"sub-store.upstream.js"
+    if live.is_symlink() or original.is_symlink() or not live.is_file():
+        raise Stop("未找到本机受管的官方 Sub-Store 程序。")
+    before=live.read_bytes()
+    upstream=original.read_bytes() if original.is_file() else before
+    patched=substore_share_bundle(upstream)
+    known_share_digests={
+        "3487f2e31a978ea17d0b4a2f41def4565d4ae865dc90301eb0208c344e2ff256",
+        "e0649fb41b8723b79362c2f57cbafe6e94f4ed42ec76c7d574c8f4dfbe4bd043",
+    }
+    if before not in (upstream,patched) and hashlib.sha256(before).hexdigest() not in known_share_digests:
+        raise Stop("在用 Sub-Store 文件与已审核的固定包及修订均不匹配。")
+    target=upstream if restore else patched
+    if target==before:
+        yield
+        return
+    if not original.exists():
+        atomic(original,upstream,0o644)
+    running=[service for service in (STORE_ADMIN_SERVICE,"viazen-aggregate.service") if active(service)]
+
+    def restart():
+        operation(["systemctl","restart","viazen-substore.service"])
+        SubStore(sub).wait_until_ready()
+        substore_health(sub)
+        for service in running:
+            if not active(service):
+                operation(["systemctl","start",service])
+
+    try:
+        atomic(live,target,0o644)
+        restart()
+        yield
+    except (Stop,OSError,ValueError,http.client.HTTPException,KeyboardInterrupt):
+        atomic(live,before,0o644)
+        restart()
+        raise
+
+
+def repair_store_admin(entry,sub,*,restore=False,ipv6=None,state=None):
+    if not sub.get("owned") or not active(STORE_ADMIN_SERVICE):
+        raise Stop("需要本机受管且运行中的 Sub-Store HTTPS 管理入口。")
+    substore_health(sub)
+    nginx=shutil.which("nginx")
+    if not nginx:
+        raise Stop("缺少现有管理入口使用的 Nginx。")
+    location=BASE/"substore-admin"
+    conf=location/"nginx.conf"
+    backup=location/"nginx.pre-share.conf"
+    chain,key=(location/n for n in ("fullchain.pem","privkey.pem"))
+    auth=Path("/etc/viazen-store-auth/users")
+    if conf.is_symlink() or backup.is_symlink() or not all(f.is_file() for f in (conf,chain,key,auth)):
+        raise Stop("Sub-Store HTTPS 配置、证书或认证文件不完整。")
+    # Keep the registered hostname, port, allowlist, certificate and password.
+    domain=entry["domain"]
+    p=entry["port"]
+    before=conf.read_bytes()
+    ipv6_note=""
+    use_ipv4=ipv4_enabled(state) if state is not None else True
+    if ipv6 is None:
+        use_ipv6,ipv6_note=store_admin_ipv6_ready(state,domain,existing_conf=before,network=entry.get("network"))
+    else:
+        use_ipv6=bool(ipv6) and not entry.get("network")
+    if not restore:
+        if not use_ipv4 and not use_ipv6:
+            raise Stop(ipv6_note or "纯 IPv6 主机尚未满足管理入口的 IPv6 与 AAAA 条件，已保留原配置。")
+        check_store_admin_prereqs(nginx)
+    desired=store_admin_config(domain,p,entry.get("network"),sub["port"],chain,key,auth,ipv6=use_ipv6,ipv4=use_ipv4).encode()
+    if restore:
+        if not backup.is_file():
+            raise Stop("此入口没有可用的专项修复前配置。")
+        target=backup.read_bytes()
+        restored_ipv6=bool(re.search(br"(?m)^\s*listen\s+\[::\]:",target)) and not entry.get("network")
+    else:
+        target=desired
+        restored_ipv6=use_ipv6
+        if before!=target and not backup.exists():
+            atomic(backup,before)
+
+    def run_probe():
+        password=private_record(STORE_ADMIN_PASSWORD)
+        pwd=password.strip() if password else None
+        for attempt in range(12):
+            try:
+                return store_admin_https_probe(domain,p,sub,pwd,nginx=nginx,chain=chain,key=key,positive_share=True)
+            except (Stop,OSError,http.client.HTTPException):
+                if attempt==11:
+                    raise
+                time.sleep(.25)
+
+    def report_probe(info,upgraded,unmanaged,unchanged=False):
+        if ipv6_note:
+            print(ipv6_note)
+        if upgraded:
+            print("已为受管旧自建来源补齐 Naive 转换（原缓存策略保留）：",",".join(upgraded))
+        if unmanaged:
+            print("已跳过非 ViaZen 受管或自定义同名来源：",",".join(unmanaged))
+        if info.get("prior_probe_remnants"):
+            print("提示：检测到历史中断遗留的临时探针项（未自动删除）：",",".join(info["prior_probe_remnants"]))
+        if info["auth_mode"]=="ephemeral-loopback-probe":
+            print("分层自检：正式入口未认证隔离与有效正向分享（含临时数据清理回读）已通过；因首次明文密码已清理，前端复制补丁经临时受控回环探针复验（正式认证文件未修改）。此探针不替代用户真实后台口令、真实公网入口可达性与真实浏览器复制按钮交互验收。")
+        elif info["live_auth_frontend_verified"]:
+            print("分层自检：正式入口认证、前端复制补丁、隔离规则与有效正向分享（含临时数据清理回读）已通过；公网直连与真实浏览器交互仍须在目标网络单独验收。")
+        else:
+            print("注意：未取得首次明文密码与受控复验上下文，正式后台已认证前端补丁未复验。")
+        if unchanged:
+            print("Sub-Store HTTPS 已处于目标配置并完成本轮分层自检。")
+        else:
+            print("Sub-Store HTTPS 官方分享修复已应用并通过本轮分层自检。")
+
+    state_before=json.loads(json.dumps(state)) if state is not None else None
+    guard_changed=False
+    state_saved=False
+
+    def sync_state_and_guard(target_ipv6):
+        nonlocal guard_changed,state_saved
+        if state_before is None:
+            return
+        before_listen_v6=bool(re.search(br"(?m)^\s*listen\s+\[::\]:",before))
+        before_state_v6=bool(state_before.get("store_admin",{}).get("ipv6"))
+        if before_listen_v6==target_ipv6 and before_state_v6==target_ipv6:
+            return
+        updated={**state_before,"store_admin":{**entry,"ipv6":bool(target_ipv6)}}
+        guard_changed=True
+        refresh_guard(updated)
+        state_saved=True
+        save(updated)
+
+    def rollback_state_and_guard():
+        if state_saved:
+            try: save(state_before)
+            finally:
+                if guard_changed:
+                    refresh_guard(state_before)
+        elif guard_changed:
+            refresh_guard(state_before)
+
+    if restore:
+        try:
+            if before!=target:
+                atomic(conf,target)
+                operation([nginx,"-t","-c",conf],name="核验回退前配置")
+                operation(["systemctl","reload",STORE_ADMIN_SERVICE])
+            with store_share_runtime(sub,restore=True):
+                readiness({"host":domain},p,leaf=chain)
+                sync_state_and_guard(restored_ipv6)
+        except (Stop,OSError,ValueError,http.client.HTTPException,KeyboardInterrupt):
+            try:
+                if before!=target:
+                    atomic(conf,before)
+                    operation(["systemctl","reload",STORE_ADMIN_SERVICE])
+            finally:
+                rollback_state_and_guard()
+            raise
+        print("已恢复修复前的 Sub-Store 入口。")
+        return
+
+    auth_before=file_sha(auth)
+    conf_changed=before!=target
+    with store_share_runtime(sub):
+        try:
+            if conf_changed:
+                atomic(conf,target)
+                operation([nginx,"-t","-c",conf],name="核验修订后的管理与分享配置")
+                operation(["systemctl","reload",STORE_ADMIN_SERVICE])
+            info=run_probe()
+            if file_sha(auth)!=auth_before:
+                raise Stop("修复过程中认证文件发生意外变更，已触发整体回退。")
+            sync_state_and_guard(use_ipv6)
+            upgraded,_,unmanaged=upgrade_substore_sources(SubStore(sub),sub)
+        except (Stop,OSError,ValueError,http.client.HTTPException,KeyboardInterrupt):
+            try:
+                if conf_changed:
+                    atomic(conf,before)
+                    operation(["systemctl","reload",STORE_ADMIN_SERVICE])
+            finally:
+                rollback_state_and_guard()
+            raise
+    report_probe(info,upgraded,unmanaged,unchanged=not conf_changed)
+
+
+def substore_admin(state, sub, *, plan=None, dns_token=""):
+    if state.get("store_admin"):
+        entry=state["store_admin"]
+        if plan is not None:
+            raise Stop("Sub-Store HTTPS 已登记但服务未就绪。请从菜单 05 核对或关闭后继续。")
+        print(f"Sub-Store HTTPS 入口 https://{url_host(entry['domain'])}:{entry['port']}/，接入信息见菜单 05 → 6。")
+        choice=menu_choice("1 应用或验证官方分享修复；2 回退分享修复；3 关闭 HTTPS 管理入口；0 返回",range(4),0)
+        if choice in ("1","2"):
+            repair_store_admin(entry,sub,restore=choice=="2",state=state)
+        elif choice=="3" and confirm("关闭 Sub-Store HTTPS 管理入口（保留 SSH 和正式聚合订阅）"):
+            operation(["systemctl","disable","--now",STORE_ADMIN_SERVICE])
+            updated={**state}
+            updated.pop("store_admin")
+            refresh_guard(updated)
+            save(updated)
+            (Path("/etc/viazen-store-auth")/"users").unlink(missing_ok=True)
+            STORE_ADMIN_PASSWORD.unlink(missing_ok=True)
+        return
+    if state.get("staged") or not sub.get("owned") or not all(active(service) for service in (
+            "viazen-substore.service","viazen-substore-guard.service","viazen-guard.service")):
+        raise Stop("需要本机受管的 Sub-Store 和隔离服务健康运行，且无待恢复节点。请保留 SSH 管理。")
+    if active(STORE_ADMIN_SERVICE):
+        raise Stop("发现未登记的 Sub-Store 后台服务。请先核对本机服务，避免覆盖。")
+    substore_health(sub)
+    backend=sub["port"]
+    firewall_conflict()
+    zone=state.get("zone","")
+    domain=store_admin_host(state)
+    protect_domain(domain)
+    if zone and domain==sub.get("publication",{}).get("domain"):
+        raise Stop("Sub-Store 管理域名与已有入口冲突。请保留 SSH 管理。")
+    used=used_ports()|firewall_protected(state,listeners())
+    used.update(state["plan"].values())
+    for rule in state.get("port_rules",{}).values():
+        used.update(rule["allowed"]+rule["closed"])
+    automatic=plan is not None
+    use_ipv4=ipv4_enabled(state)
+    plan=plan or store_admin_choice(used,pure_ipv6=not use_ipv4)
+    if not plan:
+        return
+    p,network=plan["port"],plan["network"]
+    if p in used:
+        raise Stop("所选端口已占用或保留。")
+    dual,ipv6_note=store_admin_ipv6_ready(state,domain,network=network)
+    if ipv6_note:
+        print(ipv6_note)
+    if not use_ipv4 and not dual:
+        raise Stop(ipv6_note or "纯 IPv6 主机尚未满足管理入口的 IPv6 与 AAAA 条件，已拒绝仅以 IPv4 方式启动。")
+    if zone:
+        expected_addrs=selected_addresses(state) if (dual or not use_ipv4) else (state["address"],)
+        expected_msg="AAAA 记录" if not use_ipv4 else ("A/AAAA 记录" if dual else "灰云 A 记录")
+        print(f"请核对{expected_msg} {domain} → {', '.join(expected_addrs)}。")
+        verify_direct_dns(domain,expected_addrs,wait=automatic)
+    access=f"仅允许 {network}（IPv4）" if network else ("允许公网 IPv6，需独立密码" if not use_ipv4 else ("允许公网 IPv4/IPv6，需独立密码" if dual else "允许公网 IPv4，需独立密码"))
+    if not automatic and not confirm(f"启用 https://{url_host(domain)}:{p}/，{access}，如缺失将安装 Nginx"):
+        return
+    nginx=ensure_nginx()
+    check_store_admin_prereqs(nginx)
+    blob,source=certificate_material([domain],"store-admin",dns_token=dns_token,
+                                     email_hint=state.get("wizard",{}).get("email","") if automatic else "",
+                                     automatic=automatic,ipv6=dual)
+    if p in used_ports():
+        raise Stop("HTTPS 端口现已占用。未启动管理入口。")
+    location=BASE/"substore-admin"
+    chain,key,conf=(location/n for n in ("fullchain.pem","privkey.pem","nginx.conf"))
+    atomic(chain,blob[0]); atomic(key,blob[1])
+    password,auth=nginx_auth(Path("/etc/viazen-store-auth"),"viazen-store")
+    atomic(conf,store_admin_config(domain,p,network,backend,chain,key,auth,ipv6=dual,ipv4=use_ipv4))
+    wrote_secret=False
+    try:
+        operation([nginx,"-t","-c",conf])
+        with store_share_runtime(sub):
+            substore_unit(STORE_ADMIN_SERVICE,f"""[Unit]
+Description=ViaZen authenticated Sub-Store HTTPS management
+BindsTo=viazen-substore.service viazen-substore-guard.service viazen-guard.service
+After=viazen-substore.service viazen-substore-guard.service viazen-guard.service
+PartOf=viazen-substore.service
+[Service]
+ExecStart={nginx} -c {conf} -g 'daemon off;'
+ExecReload={nginx} -c {conf} -s reload
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+[Install]
+WantedBy=multi-user.target
+""")
+            operation(["systemctl","daemon-reload"])
+            operation(["systemctl","enable","--now",STORE_ADMIN_SERVICE])
+            for attempt in range(12):
+                try:
+                    readiness({"host":domain},p,leaf=chain)
+                    break
+                except (Stop,OSError):
+                    if attempt==11:
+                        raise
+                    time.sleep(.25)
+            store_admin_https_probe(domain,p,sub,password,nginx=nginx,chain=chain,key=key,positive_share=True)
+            bind_certificate(source,chain,key,STORE_ADMIN_SERVICE,domain,p)
+            secret_dir=STORE_ADMIN_PASSWORD.parent
+            if secret_dir.is_symlink() or (secret_dir.exists() and
+                    (secret_dir.stat().st_uid!=0 or secret_dir.stat().st_mode&0o077)):
+                raise Stop("Sub-Store 初始凭据目录权限不安全。")
+            atomic(STORE_ADMIN_PASSWORD,password+"\n")
+            wrote_secret=True
+            entry={"domain":domain,"port":p,"network":network,"certificate_source":source,"ipv6":bool(dual)}
+            updated={**state,"store_admin":entry}
+            refresh_guard(updated)
+            save(updated)
+    except (Stop,OSError,ValueError,http.client.HTTPException,KeyboardInterrupt):
+        if wrote_secret:
+            STORE_ADMIN_PASSWORD.unlink(missing_ok=True)
+        operation(["systemctl","disable","--now",STORE_ADMIN_SERVICE],check=False)
+        refresh_guard(state)
+        raise
+    print(f"Sub-Store HTTPS 入口 https://{url_host(domain)}:{p}/，独立账号 viazen-store。")
+    print("首次密码从菜单 05 → 6 单独读取，重启后临时记录清除。请核对云安全组中此 TCP 端口的来源范围。")
+
+
+def store_admin_url(entry,sub):
+    # The pinned frontend supports a per-origin startup timeout in milliseconds.
+    query=urllib.parse.urlencode({"magicpath":sub["prefix"],"timeout":10000})
+    origin=f"https://{url_host(entry['domain'])}:{entry['port']}"
+    return f"{origin}/?{query}"
+
+
+def show_store_admin(entry,sub):
+    print("Sub-Store HTTPS 后台",store_admin_url(entry,sub))
+    print("在来源或集合中点复制或分享，创建官方分享后复制订阅地址或扫描二维码。")
+    print("请选择自动生成的 Token；短于 21 字符的自定义 Token 不支持公开下载。")
+    print("Clash Verge 可导入官方分享，ClashMeta 目标用于 Provider；正式聚合与客户端专用格式见 05 → 11。")
+
+
+def substore_web_diagnostics(sub):
+    import concurrent.futures
+    from html.parser import HTMLParser
+
+    class Assets(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.paths=[]
+            self.manifests=[]
+
+        def handle_starttag(self,tag,attrs):
+            values=dict(attrs)
+            if tag=="link" and values.get("rel")=="manifest" and values.get("href"):
+                self.manifests.append((values.get("href"),values.get("crossorigin","")))
+                return
+            path=values.get("src") if tag=="script" else values.get("href") if tag=="link" and values.get("rel")=="stylesheet" else None
+            if path:
+                parsed=urllib.parse.urlsplit(path)
+                if not parsed.scheme and not parsed.netloc and not parsed.query and re.fullmatch(r"/?(?:[\w.-]+/)*[\w.-]+\.(?:js|css)",parsed.path):
+                    self.paths.append("/"+parsed.path.lstrip("/"))
+
+    st=current() if STATE.exists() else {}
+    entry=st.get("store_admin")
+    password=private_record(STORE_ADMIN_PASSWORD) if entry else None
+    if entry and password:
+        auth="Basic "+base64.b64encode(("viazen-store:"+password.strip()).encode()).decode()
+        secure=True
+        domain,p=entry["domain"],entry["port"]
+        print("【一、本机回环检查（127.0.0.1）】使用现有私密凭据测量 HTTPS 代理，凭据不会显示。")
+    else:
+        auth=""
+        secure=False
+        domain,p="127.0.0.1",sub["port"]
+        print("【一、本机回环检查（127.0.0.1）】测量原始回环后台（HTTPS 代理需有效的首次凭据才能用同一方式认证测量）。")
+
+    def probe(label,path,*,use_auth=True,quiet=False):
+        started=time.monotonic()
+        with socket.create_connection(("127.0.0.1",p),timeout=8) as raw:
+            connected=time.monotonic()
+            channel=ssl.create_default_context().wrap_socket(raw,server_hostname=domain) if secure else raw
+            with channel:
+                secured=time.monotonic()
+                request=f"GET {path} HTTP/1.1\r\nHost: {url_host(domain)}:{p}\r\nConnection: close\r\n"
+                if auth and use_auth:
+                    request+=f"Authorization: {auth}\r\n"
+                channel.sendall((request+"\r\n").encode("ascii"))
+                with contextlib.closing(http.client.HTTPResponse(channel)) as response:
+                    response.begin()
+                    first_byte=time.monotonic()
+                    data=response.read(4*1024**2+1)
+                    end=time.monotonic()
+                    if len(data)>4*1024**2:
+                        raise Stop("网页诊断响应超过大小限制。")
+                    if not quiet:
+                        print(f"  {label} HTTP {response.status} · TCP {(connected-started)*1000:.0f} ms · "
+                              f"TLS {(secured-connected)*1000:.0f} ms · 响应头 {(first_byte-secured)*1000:.0f} ms · "
+                              f"正文 {(end-first_byte)*1000:.0f} ms · {len(data)} B")
+                    return response.status,data
+
+    if secure:
+        print("  独立 TLS ALPN 协商",store_admin_alpn(domain,p),"· 下列资源探针实际使用 HTTP/1.1。")
+    html_status,html_bytes=probe("Document (/)","/")
+    html_text=html_bytes.decode("utf-8","replace")
+    parser=Assets()
+    parser.feed(html_text)
+    if parser.manifests:
+        ok_cred=all(c=="use-credentials" for _,c in parser.manifests)
+        print(f"  Manifest 标签检查：{len(parser.manifests)} 项 · crossorigin=use-credentials {'通过' if ok_cred else '缺失（Chrome 可能触发 401）'}")
+        for mhref,_ in parser.manifests:
+            mpath="/"+mhref.lstrip("/")
+            if mpath not in {"/manifests.json","/manifest.webmanifest"}:
+                print("  [提示] 忽略非固定上游 Manifest 路径。")
+                continue
+            probe(f"Manifest（已认证 {mpath}）",mpath)
+            if secure:
+                st_unauth,_=probe(f"Manifest（匿名隔离检查 {mpath}）",mpath,use_auth=False)
+                if st_unauth!=401:
+                    print(c_text(f"  [警告] 匿名访问 {mpath} 返回 HTTP {st_unauth}（预期 401）","yellow"))
+    sw_status,_=probe("Service Worker (/sw.js，预期 404 禁用离线预缓存)","/sw.js")
+    dynamic_chunks=[]
+    for path in dict.fromkeys(parser.paths):
+        st_a,data_a=probe(f"静态入口 {path}",path)
+        if path=="/index.js" and st_a==200:
+            found=re.findall(r'"((?:chunks|css)/[A-Za-z0-9._-]+\.(?:js|css))"',data_a.decode("utf-8","replace"))
+            dynamic_chunks.extend("/"+f.lstrip("/") for f in found)
+    all_chunks=list(dict.fromkeys(dynamic_chunks))
+    if all_chunks:
+        print(f"  从 index.js 解析到 {len(all_chunks)} 个浏览器运行依赖 chunk/CSS，开始 6 并发压测：")
+        burst_paths=[*all_chunks,f"/{sub['prefix']}/api/utils/env",f"/{sub['prefix']}/api/subs"]
+        counts={}
+        errs=[]
+        def one(pth):
+            try:
+                st_c,body_c=probe(pth,pth,quiet=True)
+                return pth,st_c,len(body_c),""
+            except (OSError,http.client.HTTPException,ssl.SSLError) as exc:
+                return pth,0,0,str(exc)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            for pth,st_c,sz,err in pool.map(one,burst_paths):
+                counts[st_c]=counts.get(st_c,0)+1
+                if err or st_c!=200:
+                    label="/api/"+pth.split("/api/",1)[1] if "/api/" in pth else pth
+                    errs.append(f"{label} -> HTTP {st_c} {err}".strip())
+        summary="，".join(f"HTTP {k}: {v}" for k,v in sorted(counts.items()))
+        print(f"  并发加载结果（{len(burst_paths)} 项，6 并发）：{summary}")
+        if errs:
+            for item in errs[:6]:
+                print(c_text("  [异常] "+item,"red"))
+    st_env,env_body=probe("初始化 API (/api/utils/env)",f"/{sub['prefix']}/api/utils/env")
+    if st_env==200:
+        try:
+            check_store_browser_environment(env_body)
+            print(c_text("  [通过] /api/utils/env 返回有效官方环境 JSON（自动 magicpath 就绪）","green"))
+        except Stop as exc:
+            print(c_text(f"  [异常] {exc}","red"))
+    probe("来源列表 API (/api/subs)",f"/{sub['prefix']}/api/subs")
+
+    # Part 2: Server-side public IP / SNI check (clearly separated from loopback & external user path)
+    if entry:
+        pub_addr=st.get("address","")
+        print(f"\n【二、服务端本机公网地址直连检查（{pub_addr or domain}:{entry['port']}）】")
+        if pub_addr:
+            try:
+                started_p=time.monotonic()
+                with socket.create_connection((pub_addr,entry["port"]),timeout=6) as praw:
+                    c_p=time.monotonic()
+                    pctx=ssl.create_default_context()
+                    pctx.set_alpn_protocols(["h2","http/1.1"])
+                    with pctx.wrap_socket(praw,server_hostname=entry["domain"]) as pconn:
+                        s_p=time.monotonic()
+                        pproto=pconn.selected_alpn_protocol() or "http/1.1"
+                        ptls=pconn.version() or ""
+                with socket.create_connection((pub_addr,entry["port"]),timeout=6) as praw2:
+                    with ssl.create_default_context().wrap_socket(praw2,server_hostname=entry["domain"]) as pconn2:
+                        req=f"HEAD / HTTP/1.1\r\nHost: {url_host(entry['domain'])}:{entry['port']}\r\nConnection: close\r\n"
+                        pconn2.sendall((req+"\r\n").encode("ascii"))
+                        with contextlib.closing(http.client.HTTPResponse(pconn2,method="HEAD")) as resp:
+                            resp.begin()
+                            print(f"  公网地址 {pub_addr}:{entry['port']} 匿名 HEAD -> HTTP {resp.status}（预期 401）· "
+                                  f"{ptls}/{pproto} · TCP {(c_p-started_p)*1000:.0f} ms · TLS {(s_p-c_p)*1000:.0f} ms")
+            except (OSError,ssl.SSLError,http.client.HTTPException) as exc:
+                print(c_text(f"  [提示] 本机访问公网地址 {pub_addr}:{entry['port']} 未完成（云厂商 NAT/回环路由限制或监听异常）：{exc}","yellow"))
+    print("\n【三、诊断边界说明】")
+    print("  1) 上述第 1 项为服务端本机回环检查，第 2 项为服务端本机公网 IP 检查，均不代表用户家庭宽带/旁路由/ISP 路径。")
+    print("  2) 若服务端回环、公网 IP 与手机热点均正常，而家庭网络出现 ERR_CONNECTION_CLOSED 或 curl (35)，")
+    print("     请区分应用与外部网络路径异常。以上结果无法确定具体阻断位置。")
+
+
+_FED_THREAD_LOCK = threading.RLock()
+_FED_RECONCILE_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def fed_lock():
+    BASE.mkdir(mode=0o700, exist_ok=True)
+    with _FED_THREAD_LOCK:
+        fd = os.open(FED_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def fed_nginx_port():
+    path = FEDSTATE if FEDSTATE != Path("/etc/viazen/federation.json") else BASE / "federation.json"
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        data = json.loads(path.read_text())
+        p = data.get("local_port")
+        if type(p) is int and 1024 <= p <= 65535 and data.get("group_id"):
+            return p
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return None
+
+
+def fed_validate_url(url, purpose="endpoint"):
+    if not isinstance(url, str) or not url or len(url) > 2048:
+        raise Stop("联合聚合 URL 为空或超出长度限制。")
+    parsed = urllib.parse.urlsplit(url.strip())
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username or
+            parsed.password or parsed.fragment):
+        raise Stop("联合聚合仅允许无凭据、无锚点的 HTTPS 地址。")
+    try:
+        p = parsed.port or 443
+    except ValueError:
+        raise Stop("联合聚合 URL 端口无效。") from None
+    if not 1 <= p <= 65535:
+        raise Stop("联合聚合 URL 端口超出范围。")
+    host_name = parsed.hostname.lower()
+    if purpose == "endpoint":
+        if parsed.path not in ("", "/") or parsed.query:
+            raise Stop("联合聚合节点入口 URL 不得包含额外路径或查询参数。")
+    elif purpose == "native_sub":
+        if not parsed.path or parsed.path == "/":
+            raise Stop("成员原生订阅 URL 缺少有效路径。")
+        lower_path = parsed.path.lower()
+        for forbidden in ("/download/collection/", "/share/col/", "/_viazen_fed/", "/api/"):
+            if forbidden in lower_path:
+                raise Stop("禁止循环聚合：成员来源必须使用原生 S-UI 订阅，禁止指向集合或联合接口。")
+    else:
+        raise Stop("未知 URL 校验用途。")
+    literal = ip_identity(host_name)
+    if literal is not None:
+        ips = [literal]
+    else:
+        resolved = dns_addresses(host_name)
+        if not resolved and FED_ALLOW_LOOPBACK and host_name == "localhost":
+            resolved = ["127.0.0.1"]
+        if not resolved:
+            raise Stop(f"无法解析联合聚合地址 {host_name}。")
+        ips = [ipaddress.ip_address(item) for item in resolved]
+    blocked_nets = tuple(map(ipaddress.ip_network, BOUNDARY))
+    for ip_obj in ips:
+        if FED_ALLOW_LOOPBACK and ip_obj.is_loopback:
+            continue
+        if not ip_obj.is_global or ip_obj.is_multicast or any(ip_obj in net for net in blocked_nets):
+            raise Stop(f"联合聚合地址 {host_name} 解析到非公网或受限网段，已拒绝（SSRF 防护）。")
+    if purpose == "endpoint":
+        return f"https://{url_host(host_name)}:{p}"
+    return url.strip()
+
+
+def fed_validate_member(mid, row):
+    if (not isinstance(mid, str) or not re.fullmatch(r"[a-f0-9]{16,64}", mid) or
+            not isinstance(row, dict) or row.get("member_id") != mid):
+        raise Stop("联合聚合成员标识格式无效。")
+    label = str(row.get("label") or "").strip().lower()
+    if not label or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", label):
+        raise Stop(f"联合聚合成员标签无效：{label!r}")
+    auth_key = row.get("auth_key")
+    if not isinstance(auth_key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", auth_key):
+        raise Stop(f"联合聚合成员 {label} 缺少合规认证密钥。")
+    endpoint = fed_validate_url(row.get("endpoint", ""), purpose="endpoint")
+    native_sub_url = fed_validate_url(row.get("native_sub_url", ""), purpose="native_sub")
+    joined_at = int(row.get("joined_at", 0))
+    updated_at = int(row.get("updated_at", joined_at))
+    rev = int(row.get("rev", 1))
+    if joined_at <= 0 or updated_at <= 0 or rev < 1:
+        raise Stop(f"联合聚合成员 {label} 版本或时间戳无效。")
+    return {
+        "member_id": mid,
+        "label": label,
+        "endpoint": endpoint,
+        "native_sub_url": native_sub_url,
+        "auth_key": auth_key,
+        "joined_at": joined_at,
+        "updated_at": updated_at,
+        "rev": rev,
+        "added_by": str(row.get("added_by") or mid),
+    }
+
+
+def fed_validate_state(data, *, validate_urls=True):
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        raise Stop("联合聚合状态文件版本或结构无效。")
+    gid = data.get("group_id")
+    if not isinstance(gid, str) or not re.fullmatch(r"[a-f0-9]{16,64}", gid):
+        raise Stop("联合聚合组 ID 无效。")
+    gname = str(data.get("group_name") or "viazen-mesh").strip()
+    if not gname or len(gname) > 48 or re.search(r"[\x00-\x1f\x7f]", gname):
+        raise Stop("联合聚合组名称无效。")
+    members_in = data.get("members")
+    removed_in = data.get("removed")
+    invites_in = data.get("invites", {})
+    aliases_in = data.get("legacy_aliases", {})
+    if not isinstance(members_in, dict) or not isinstance(removed_in, dict) or not isinstance(invites_in, dict) or not isinstance(aliases_in, dict):
+        raise Stop("联合聚合状态字段类型无效。")
+    if len(members_in) > 64 or len(removed_in) > 256 or len(invites_in) > 256:
+        raise Stop("联合聚合状态记录数超出安全上限。")
+    members = {}
+    for mid, row in members_in.items():
+        if validate_urls:
+            members[mid] = fed_validate_member(mid, row)
+        else:
+            if not isinstance(row, dict) or row.get("member_id") != mid:
+                raise Stop("联合聚合成员记录不一致。")
+            members[mid] = dict(row)
+    removed = {}
+    for mid, row in removed_in.items():
+        if not isinstance(mid, str) or not re.fullmatch(r"[a-f0-9]{16,64}", mid) or not isinstance(row, dict):
+            raise Stop("联合聚合移除墓碑记录无效。")
+        removed[mid] = {
+            "removed_at": int(row.get("removed_at", 0)),
+            "removed_by": str(row.get("removed_by") or ""),
+            "reason": str(row.get("reason") or "permanent-removal")[:128],
+        }
+    invites = {}
+    for iid, row in invites_in.items():
+        if not isinstance(iid, str) or not re.fullmatch(r"[a-f0-9]{12,64}", iid) or not isinstance(row, dict):
+            raise Stop("联合聚合邀请记录无效。")
+        shash = row.get("secret_hash", "")
+        if not isinstance(shash, str) or not re.fullmatch(r"[a-f0-9]{64}", shash):
+            raise Stop("联合聚合邀请摘要格式无效。")
+        invites[iid] = {
+            "invite_id": iid,
+            "secret_hash": shash,
+            "created_by": str(row.get("created_by") or ""),
+            "created_at": int(row.get("created_at", 0)),
+            "expires_at": int(row.get("expires_at", 0)),
+            "used_by": str(row["used_by"]) if row.get("used_by") else None,
+            "used_at": int(row["used_at"]) if row.get("used_at") else None,
+            "revoked": bool(row.get("revoked", False)),
+        }
+    aliases = {}
+    for aname, labels in aliases_in.items():
+        if not SUB_SLUG.fullmatch(str(aname)) or not isinstance(labels, list) or not all(isinstance(x, str) and SUB_SLUG.fullmatch(x) for x in labels):
+            raise Stop("联合聚合保留集合别名配置无效。")
+        aliases[aname] = list(dict.fromkeys(labels))
+    out = {
+        "schema": 1,
+        "group_id": gid,
+        "group_name": gname,
+        "members": members,
+        "removed": removed,
+        "invites": invites,
+        "legacy_aliases": aliases,
+    }
+    if "self_id" in data:
+        sid = data["self_id"]
+        if not isinstance(sid, str) or not re.fullmatch(r"[a-f0-9]{16,64}", sid):
+            raise Stop("本机联合聚合身份标识无效。")
+        out["self_id"] = sid
+    if "local_port" in data:
+        lp = data["local_port"]
+        if type(lp) is not int or not 1024 <= lp <= 65535:
+            raise Stop("联合聚合本机回环监听端口无效。")
+        out["local_port"] = lp
+    if isinstance(data.get("peer_health"), dict):
+        out["peer_health"] = dict(data["peer_health"])
+    return out
+
+
+def fed_load(*, validate_urls=True):
+    if not FEDSTATE.is_file():
+        return None
+    raw = json.loads(FEDSTATE.read_text())
+    return fed_validate_state(raw, validate_urls=validate_urls)
+
+
+def fed_save(state):
+    atomic(FEDSTATE, json.dumps(state, ensure_ascii=False, indent=2) + "\n", 0o600)
+
+
+def fed_sync_view(state):
+    return {
+        "schema": 1,
+        "group_id": state["group_id"],
+        "group_name": state.get("group_name", "viazen-mesh"),
+        "members": {k: dict(v) for k, v in sorted(state.get("members", {}).items())},
+        "removed": {k: dict(v) for k, v in sorted(state.get("removed", {}).items())},
+        "invites": {k: dict(v) for k, v in sorted(state.get("invites", {}).items())},
+        "legacy_aliases": {k: list(v) for k, v in sorted(state.get("legacy_aliases", {}).items())},
+    }
+
+
+def fed_member_slugs(state):
+    used = set()
+    mapping = {}
+    ordered = sorted(
+        state.get("members", {}).values(),
+        key=lambda m: (int(m.get("joined_at", 0)), str(m.get("member_id", ""))),
+    )
+    for m in ordered:
+        mid = m["member_id"]
+        base = re.sub(r"[^a-z0-9-]", "-", str(m.get("label", "node")).lower()).strip("-") or "node"
+        slug = base
+        if slug in used:
+            slug = f"{base}-{mid[-4:].lower()}"
+        idx = 2
+        while slug in used:
+            slug = f"{base}-{idx}"
+            idx += 1
+        used.add(slug)
+        mapping[mid] = slug
+    return mapping
+
+
+def fed_register_us_jp_alias(state):
+    labels = {m.get("label", "").lower() for m in state.get("members", {}).values()}
+    aliases = dict(state.get("legacy_aliases") or {})
+    if {"us01", "jp01"}.issubset(labels) and "viazen-us-jp" not in aliases:
+        aliases["viazen-us-jp"] = ["us01", "jp01"]
+        state["legacy_aliases"] = aliases
+
+
+def fed_merge_state(local, remote, *, now=None):
+    now = int(time.time() if now is None else now)
+    if local.get("group_id") != remote.get("group_id"):
+        raise Stop("联合聚合组标识不匹配，拒绝合并。")
+    before_json = json.dumps(fed_sync_view(local), sort_keys=True, ensure_ascii=False)
+    merged_removed = {}
+    for src in (local.get("removed") or {}, remote.get("removed") or {}):
+        for mid, row in src.items():
+            prev = merged_removed.get(mid)
+            if prev is None or (int(row.get("removed_at", 0)), str(row.get("removed_by", ""))) < (int(prev.get("removed_at", 0)), str(prev.get("removed_by", ""))):
+                merged_removed[mid] = dict(row)
+    merged_members = {}
+    for src in (local.get("members") or {}, remote.get("members") or {}):
+        for mid, row in src.items():
+            if mid in merged_removed:
+                continue
+            prev = merged_members.get(mid)
+            if prev is None:
+                merged_members[mid] = dict(row)
+            else:
+                k_new = (int(row.get("rev", 1)), int(row.get("updated_at", 0)), str(row.get("endpoint", "")))
+                k_old = (int(prev.get("rev", 1)), int(prev.get("updated_at", 0)), str(prev.get("endpoint", "")))
+                if k_new > k_old:
+                    merged_members[mid] = dict(row)
+    merged_invites = {}
+    for src in (local.get("invites") or {}, remote.get("invites") or {}):
+        for iid, row in src.items():
+            prev = merged_invites.get(iid)
+            if prev is None:
+                merged_invites[iid] = dict(row)
+            else:
+                item = dict(prev)
+                item["revoked"] = bool(prev.get("revoked")) or bool(row.get("revoked"))
+                if row.get("used_by"):
+                    if not prev.get("used_by") or (int(row.get("used_at") or 0), str(row["used_by"])) < (int(prev.get("used_at") or 0), str(prev["used_by"])):
+                        item["used_by"] = row["used_by"]
+                        item["used_at"] = row.get("used_at")
+                merged_invites[iid] = item
+    # Keep invites for 24h after expiry to defend against delayed replay, prune ancient unused entries.
+    pruned_invites = {}
+    for iid, row in merged_invites.items():
+        if int(row.get("expires_at", 0)) + 86400 >= now or row.get("used_by"):
+            pruned_invites[iid] = row
+    merged_aliases = {k: list(v) for k, v in (local.get("legacy_aliases") or {}).items()}
+    for k, v in (remote.get("legacy_aliases") or {}).items():
+        if k not in merged_aliases:
+            merged_aliases[k] = list(v)
+    merged = {
+        **local,
+        "schema": 1,
+        "group_id": local["group_id"],
+        "group_name": local.get("group_name") or remote.get("group_name") or "viazen-mesh",
+        "members": merged_members,
+        "removed": merged_removed,
+        "invites": pruned_invites,
+        "legacy_aliases": merged_aliases,
+    }
+    fed_register_us_jp_alias(merged)
+    after_json = json.dumps(fed_sync_view(merged), sort_keys=True, ensure_ascii=False)
+    return merged, (after_json != before_json)
+
+
+class _FedNonceCache:
+    def __init__(self, ttl=FED_NONCE_TTL, max_items=4096):
+        self.ttl = ttl
+        self.max_items = max_items
+        self._lock = threading.Lock()
+        self._seen = {}
+
+    def check_and_record(self, member_id, nonce, now=None):
+        now = int(time.time() if now is None else now)
+        key = (str(member_id), str(nonce))
+        with self._lock:
+            cutoff = now - self.ttl
+            if len(self._seen) > self.max_items:
+                self._seen = {k: ts for k, ts in self._seen.items() if ts >= cutoff}
+            ts = self._seen.get(key)
+            if ts is not None and ts >= cutoff:
+                return False
+            self._seen[key] = now
+            return True
+
+
+def fed_canonical(method, path, ts, nonce, body_bytes):
+    digest = hashlib.sha256(body_bytes).hexdigest()
+    return f"{method.upper()}\n{path}\n{ts}\n{nonce}\n{digest}".encode("ascii")
+
+
+def fed_sign_headers(member_id, auth_key, method, path, body_bytes, *, now=None, nonce=None):
+    ts = str(int(time.time() if now is None else now))
+    nonce = nonce or secrets.token_hex(16)
+    msg = fed_canonical(method, path, ts, nonce, body_bytes)
+    sig = hmac.new(auth_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return {
+        "X-ViaZen-Fed-Member": member_id,
+        "X-ViaZen-Fed-TS": ts,
+        "X-ViaZen-Fed-Nonce": nonce,
+        "X-ViaZen-Fed-Sig": sig,
+    }
+
+
+def fed_verify_request(fed_state, method, path, headers, body_bytes, nonce_cache, *, now=None):
+    now = int(time.time() if now is None else now)
+    norm = {k.lower(): v for k, v in headers.items()}
+    mid = (norm.get("x-viazen-fed-member") or "").strip()
+    ts_raw = (norm.get("x-viazen-fed-ts") or "").strip()
+    nonce = (norm.get("x-viazen-fed-nonce") or "").strip()
+    sig = (norm.get("x-viazen-fed-sig") or "").strip().lower()
+    if not mid or not ts_raw or not nonce or not sig:
+        return 403, "missing_auth_headers"
+    if mid in (fed_state.get("removed") or {}):
+        return 403, "member_revoked"
+    member = (fed_state.get("members") or {}).get(mid)
+    if not member:
+        return 403, "unknown_member"
+    if not re.fullmatch(r"[0-9]{9,13}", ts_raw):
+        return 403, "invalid_timestamp"
+    ts = int(ts_raw)
+    if abs(now - ts) > FED_SKEW_SECONDS:
+        return 403, "stale_timestamp"
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,64}", nonce) or not re.fullmatch(r"[a-f0-9]{64}", sig):
+        return 403, "malformed_auth"
+    msg = fed_canonical(method, path, ts_raw, nonce, body_bytes)
+    expected = hmac.new(member["auth_key"].encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        return 403, "invalid_signature"
+    if nonce_cache is not None and not nonce_cache.check_and_record(mid, nonce, now=now):
+        return 403, "replay_detected"
+    return 200, mid
+
+
+def fed_create_invite(fed_state, *, ttl=FED_INVITE_TTL, now=None):
+    now = int(time.time() if now is None else now)
+    self_id = fed_state["self_id"]
+    if self_id in (fed_state.get("removed") or {}) or self_id not in (fed_state.get("members") or {}):
+        raise Stop("当前节点不在有效联合组成员名单中，无法签发邀请。")
+    ttl = max(60, min(7200, int(ttl)))
+    invite_id = secrets.token_hex(8)
+    secret = secrets.token_urlsafe(32)
+    expires_at = now + ttl
+    fed_state.setdefault("invites", {})[invite_id] = {
+        "invite_id": invite_id,
+        "secret_hash": hashlib.sha256(secret.encode("utf-8")).hexdigest(),
+        "created_by": self_id,
+        "created_at": now,
+        "expires_at": expires_at,
+        "used_by": None,
+        "used_at": None,
+        "revoked": False,
+    }
+    payload = {
+        "v": 1,
+        "g": fed_state["group_id"],
+        "e": fed_state["members"][self_id]["endpoint"],
+        "i": invite_id,
+        "k": secret,
+        "x": expires_at,
+    }
+    encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
+    return f"VZFED1.{encoded}", invite_id, expires_at
+
+
+def fed_parse_invite(token, *, now=None):
+    now = int(time.time() if now is None else now)
+    if not isinstance(token, str) or not token.strip().startswith("VZFED1."):
+        raise Stop("邀请令牌格式无效（必须以 VZFED1. 开头）。")
+    body = token.strip()[7:]
+    try:
+        padded = body + "=" * (-len(body) % 4)
+        obj = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (ValueError, UnicodeError):
+        raise Stop("邀请令牌解码失败，请核对是否复制完整。") from None
+    if not isinstance(obj, dict) or obj.get("v") != 1:
+        raise Stop("不支持的邀请令牌版本。")
+    gid = obj.get("g", "")
+    iid = obj.get("i", "")
+    secret = obj.get("k", "")
+    exp = int(obj.get("x", 0))
+    if (not re.fullmatch(r"[a-f0-9]{16,64}", str(gid)) or
+            not re.fullmatch(r"[a-f0-9]{12,64}", str(iid)) or
+            not isinstance(secret, str) or len(secret) < 24):
+        raise Stop("邀请令牌字段不完整或格式错误。")
+    if exp < now:
+        raise Stop("邀请令牌已过期，请在现有成员重新生成。")
+    endpoint = fed_validate_url(obj.get("e", ""), purpose="endpoint")
+    return {"group_id": gid, "endpoint": endpoint, "invite_id": iid, "secret": secret, "expires_at": exp}
+
+
+def fed_local_identity(host_state=None, sub_state=None):
+    st = host_state if host_state is not None else current()
+    sub = sub_state if sub_state is not None else (json.loads(SUBSTATE.read_text()) if SUBSTATE.is_file() else None)
+    if not st.get("public") and st.get("phase") != "跨机恢复待复查":
+        raise Stop("联合聚合需要本机 S-UI 原生 HTTPS 订阅已就绪。")
+    if not sub or not sub.get("owned") or not sub.get("publication"):
+        raise Stop("联合聚合需要本机已开启受管 Sub-Store 正式 HTTPS 聚合发布（菜单 05 → 7 或菜单 01）。")
+    pub = sub["publication"]
+    if pub.get("origin_nets"):
+        raise Stop("当前正式聚合处于橙云回源白名单限制模式，无法直接接受其他 VPS 同步请求；请先使用灰云或直连聚合入口。")
+    endpoint = fed_validate_url(f"https://{url_host(pub['domain'])}:{pub['port']}", purpose="endpoint")
+    sub_route = f"/{st['sub_path']}/{urllib.parse.quote(st['client_name'], safe='')}"
+    native_sub_url = fed_validate_url(f"https://{url_host(sub_host(st))}:{st['sub_port']}{sub_route}", purpose="native_sub")
+    label = str(st.get("label") or "node").lower()
+    return label, endpoint, native_sub_url
+
+
+def fed_rpc(endpoint, path, payload, *, auth_member=None, auth_key=None, timeout=12):
+    clean_ep = fed_validate_url(endpoint, purpose="endpoint")
+    parsed = urllib.parse.urlsplit(clean_ep)
+    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(body) > FED_MAX_BODY:
+        raise Stop("联合同步报文超过安全上限。")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "ViaZen-Federation/2.0.2",
+        "Connection": "close",
+    }
+    if auth_member and auth_key:
+        headers.update(fed_sign_headers(auth_member, auth_key, "POST", path, body))
+    ctx = FED_SSL_CONTEXT if FED_SSL_CONTEXT is not None else ssl.create_default_context()
+    conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=timeout, context=ctx)
+    try:
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read(FED_MAX_BODY + 1)
+        if len(raw) > FED_MAX_BODY:
+            raise Stop("对端联合同步响应超出安全上限。")
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeError):
+            data = {"error": raw.decode("utf-8", errors="replace")[:200]}
+        return resp.status, data
+    finally:
+        conn.close()
+
+
+def fed_reconcile_local(fed_state, *, api=None, sub_state=None, publish=True):
+    sub = sub_state if sub_state is not None else (json.loads(SUBSTATE.read_text()) if SUBSTATE.is_file() else None)
+    if not sub or not sub.get("owned"):
+        raise Stop("未发现受管 Sub-Store 状态，无法校准联合集合。")
+    client = api if api is not None else SubStore(sub)
+    self_id = fed_state["self_id"]
+    if self_id in (fed_state.get("removed") or {}) or self_id not in (fed_state.get("members") or {}):
+        return {"revoked_self": True, "collections": [], "sources": [], "removed_collections": [], "removed_sources": []}
+    slugs = fed_member_slugs(fed_state)
+    self_slug = slugs[self_id]
+    local_source = (sub.get("bridge") or {}).get("source") or f"vps-local-{self_slug}"
+    existing_subs = {row["name"]: row for row in client.call("/api/subs")}
+    if local_source not in existing_subs:
+        raise Stop(f"缺少本机受管来源 {local_source}，请先确认同机桥接正常。")
+    source_for = {self_id: local_source}
+    desired_remote_sources = []
+    for mid, slug in slugs.items():
+        if mid == self_id:
+            continue
+        member = fed_state["members"][mid]
+        url = fed_validate_url(member["native_sub_url"], purpose="native_sub")
+        src_name = f"vps-fed-{slug}"
+        source_for[mid] = src_name
+        desired_remote_sources.append(src_name)
+        src_body = {
+            "name": src_name,
+            "source": "remote",
+            "url": url,
+            "noFlow": True,
+            "noCache": True,
+            "ua": "ViaZen/1.1.1",
+            "process": [{"type": "Script Operator", "args": {"mode": "script", "content": SUB_NATIVE_NAIVE}}],
+        }
+        if src_name in existing_subs:
+            cur_row = client.call("/api/sub/" + urllib.parse.quote(src_name, safe=""))
+            if (cur_row.get("url") != url or cur_row.get("noFlow") is not True or
+                    cur_row.get("noCache") is not True or cur_row.get("ua") != "ViaZen/1.1.1" or
+                    not has_naive_operator(cur_row.get("process"))):
+                client.call("/api/sub/" + urllib.parse.quote(src_name, safe=""), "PATCH", src_body)
+        else:
+            client.call("/api/subs", "POST", src_body)
+    desired_collections = {}
+    ordered_mids = sorted(slugs.keys(), key=lambda m: (slugs[m] != self_slug, slugs[m]))
+    for mid in ordered_mids:
+        slug = slugs[mid]
+        desired_collections[f"viazen-{slug}"] = [source_for[mid]]
+    # Semantic aliases (e.g. viazen-us-jp strictly contains US01 + JP01 only, never mixes SG01/HK01).
+    slug_to_mid = {slug: mid for mid, slug in slugs.items()}
+    label_to_mid = {}
+    for mid in sorted(slugs.keys(), key=lambda m: (int(fed_state["members"][m].get("joined_at", 0)), m)):
+        lbl = fed_state["members"][mid].get("label", "").lower()
+        label_to_mid.setdefault(lbl, mid)
+    for alias_name, req_labels in sorted((fed_state.get("legacy_aliases") or {}).items()):
+        resolved_mids = []
+        for req in req_labels:
+            mid = slug_to_mid.get(req) or label_to_mid.get(req)
+            if mid:
+                resolved_mids.append(mid)
+        if len(resolved_mids) == len(req_labels) and len(resolved_mids) >= 2:
+            desired_collections[alias_name] = [source_for[m] for m in resolved_mids]
+    # Permanent all-members collection whose URL, secret, and share tokens never rotate on membership change.
+    all_sources = [source_for[mid] for mid in sorted(slugs.keys(), key=lambda m: slugs[m])]
+    desired_collections["viazen-all"] = all_sources
+    existing_cols = {row["name"] for row in client.call("/api/collections")}
+    for col_name, src_list in desired_collections.items():
+        if col_name in existing_cols:
+            cur_col = client.call("/api/collection/" + urllib.parse.quote(col_name, safe=""))
+            if cur_col.get("subscriptions") != src_list:
+                save_sub_collection(client, col_name, src_list, existing=True)
+        else:
+            save_sub_collection(client, col_name, src_list, existing=False)
+    prev_managed_cols = set(sub.get("fed_managed_collections") or [])
+    prev_managed_srcs = set(sub.get("fed_managed_sources") or [])
+    stale_cols = sorted(c for c in prev_managed_cols if c not in desired_collections and c != f"viazen-{self_slug}")
+    stale_srcs = sorted(s for s in prev_managed_srcs if s not in set(desired_remote_sources) and s != local_source)
+    if publish and sub.get("publication"):
+        substore_publish(
+            sub,
+            client,
+            batch={
+                "publish": list(desired_collections.keys()),
+                "remove": stale_cols,
+                "strict": [f"viazen-{self_slug}", "viazen-all"],
+            },
+        )
+    # Delete stale collections AFTER publication & viazen-all stop referencing them.
+    live_cols = {row["name"] for row in client.call("/api/collections")}
+    for col_name in stale_cols:
+        if col_name in live_cols:
+            client.call("/api/collection/" + urllib.parse.quote(col_name, safe=""), "DELETE")
+    # Delete stale remote sources AFTER no collection references them.
+    ref_sources = {s for row in client.call("/api/collections") for s in (row.get("subscriptions") or [])}
+    live_subs = {row["name"] for row in client.call("/api/subs")}
+    removed_sources = []
+    for src_name in stale_srcs:
+        if src_name in live_subs and src_name not in ref_sources:
+            client.call("/api/sub/" + urllib.parse.quote(src_name, safe=""), "DELETE")
+            removed_sources.append(src_name)
+    sub["fed_managed_sources"] = sorted(desired_remote_sources)
+    sub["fed_managed_collections"] = sorted(desired_collections.keys())
+    managed_all = [x for x in (sub.get("managed_vps_sources") or []) if x not in set(removed_sources)]
+    for src_name in desired_remote_sources:
+        if src_name not in managed_all:
+            managed_all.append(src_name)
+    sub["managed_vps_sources"] = managed_all
+    if sub_state is None or SUBSTATE.is_file():
+        atomic(SUBSTATE, json.dumps(sub))
+    return {
+        "revoked_self": False,
+        "sources": sorted(desired_remote_sources),
+        "collections": list(desired_collections.keys()),
+        "removed_collections": stale_cols,
+        "removed_sources": removed_sources,
+    }
+
+
+def fed_push_peers(fed_state, *, timeout=10, reconcile=True, api=None, sub_state=None):
+    self_id = fed_state["self_id"]
+    self_member = (fed_state.get("members") or {}).get(self_id)
+    if not self_member:
+        return fed_state, [], {}
+    auth_key = self_member["auth_key"]
+    results = {}
+    any_changed = False
+    cur = fed_state
+    peers = [(mid, dict(row)) for mid, row in sorted((cur.get("members") or {}).items()) if mid != self_id]
+    now = int(time.time())
+    health = dict(cur.get("peer_health") or {})
+    for mid, peer in peers:
+        rec = dict(health.get(mid) or {"last_ok": 0, "last_attempt": 0, "last_error": "", "failures": 0})
+        rec["last_attempt"] = now
+        try:
+            status_code, resp = fed_rpc(
+                peer["endpoint"],
+                "/_viazen_fed/sync",
+                {"state": fed_sync_view(cur)},
+                auth_member=self_id,
+                auth_key=auth_key,
+                timeout=timeout,
+            )
+            if status_code == 200 and isinstance(resp, dict) and isinstance(resp.get("state"), dict):
+                remote_view = fed_validate_state(resp["state"])
+                with fed_lock():
+                    latest = fed_load() if FEDSTATE.is_file() else cur
+                    merged, changed = fed_merge_state(latest, remote_view)
+                    rec["last_ok"] = now
+                    rec["last_error"] = ""
+                    rec["failures"] = 0
+                    health[mid] = rec
+                    merged["peer_health"] = health
+                    cur = merged
+                    if FEDSTATE.is_file():
+                        fed_save(cur)
+                if changed:
+                    any_changed = True
+                results[mid] = {"ok": True, "status": 200, "changed": changed}
+            else:
+                err = str(resp.get("error") if isinstance(resp, dict) else resp) or f"HTTP {status_code}"
+                rec["last_error"] = f"HTTP {status_code}: {err}"
+                rec["failures"] = int(rec.get("failures", 0)) + 1
+                health[mid] = rec
+                results[mid] = {"ok": False, "status": status_code, "error": err}
+        except (Stop, OSError, ssl.SSLError, http.client.HTTPException, ValueError) as exc:
+            rec["last_error"] = str(exc)[:200]
+            rec["failures"] = int(rec.get("failures", 0)) + 1
+            health[mid] = rec
+            results[mid] = {"ok": False, "status": 0, "error": str(exc)[:200]}
+    with fed_lock():
+        latest = fed_load() if FEDSTATE.is_file() else cur
+        latest["peer_health"] = health
+        if FEDSTATE.is_file():
+            fed_save(latest)
+        cur = latest
+    if any_changed and reconcile:
+        fed_reconcile_local(cur, api=api, sub_state=sub_state, publish=True)
+    return cur, [mid for mid, r in results.items() if not r["ok"]], results
+
+
+def fed_sync_now(*, force_reconcile=False, timeout=10, api=None, sub_state=None):
+    with fed_lock():
+        cur = fed_load()
+        if not cur:
+            raise Stop("本机尚未加入任何联合聚合组。")
+    cur, failed, results = fed_push_peers(cur, timeout=timeout, reconcile=True, api=api, sub_state=sub_state)
+    if force_reconcile:
+        fed_reconcile_local(cur, api=api, sub_state=sub_state, publish=True)
+    return cur
+
+
+def fed_handle_join(payload, *, api_factory=None, sub_loader=None, reconcile_hook=None, now=None, defer_post=False):
+    now = int(time.time() if now is None else now)
+    if not isinstance(payload, dict):
+        return (400, {"error": "invalid_payload"}, None) if defer_post else (400, {"error": "invalid_payload"})
+    gid = payload.get("group_id", "")
+    iid = payload.get("invite_id", "")
+    secret = payload.get("secret", "")
+    raw_member = payload.get("member")
+    if not isinstance(raw_member, dict) or not iid or not secret:
+        return (400, {"error": "missing_fields"}, None) if defer_post else (400, {"error": "missing_fields"})
+    try:
+        mid = str(raw_member.get("member_id") or "")
+        member = fed_validate_member(mid, raw_member)
+    except Stop as exc:
+        return (400, {"error": str(exc)}, None) if defer_post else (400, {"error": str(exc)})
+    with fed_lock():
+        state = fed_load()
+        if not state:
+            return (404, {"error": "federation_not_configured"}, None) if defer_post else (404, {"error": "federation_not_configured"})
+        if gid != state["group_id"]:
+            return (403, {"error": "group_mismatch"}, None) if defer_post else (403, {"error": "group_mismatch"})
+        if state["self_id"] in (state.get("removed") or {}):
+            return (403, {"error": "host_revoked"}, None) if defer_post else (403, {"error": "host_revoked"})
+        if mid in (state.get("removed") or {}):
+            return (403, {"error": "member_revoked"}, None) if defer_post else (403, {"error": "member_revoked"})
+        inv = (state.get("invites") or {}).get(iid)
+        if not inv:
+            return (403, {"error": "invalid_invite"}, None) if defer_post else (403, {"error": "invalid_invite"})
+        if inv.get("revoked"):
+            return (403, {"error": "invite_revoked"}, None) if defer_post else (403, {"error": "invite_revoked"})
+        if inv.get("used_by"):
+            return (403, {"error": "invite_used"}, None) if defer_post else (403, {"error": "invite_used"})
+        if int(inv.get("expires_at", 0)) < now:
+            return (403, {"error": "invite_expired"}, None) if defer_post else (403, {"error": "invite_expired"})
+        actual_hash = hashlib.sha256(str(secret).encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(actual_hash, inv["secret_hash"]):
+            return (403, {"error": "invalid_invite_secret"}, None) if defer_post else (403, {"error": "invalid_invite_secret"})
+        inv["used_by"] = mid
+        inv["used_at"] = now
+        member["added_by"] = state["self_id"]
+        state["members"][mid] = member
+        fed_register_us_jp_alias(state)
+        fed_save(state)
+        response_view = fed_sync_view(state)
+        snapshot = json.loads(json.dumps(state))
+
+    def _post_join():
+        with _FED_RECONCILE_LOCK:
+            try:
+                latest = fed_load() or snapshot
+                if reconcile_hook is not None:
+                    reconcile_hook(latest)
+                else:
+                    sub = sub_loader() if sub_loader else None
+                    api = api_factory(sub) if api_factory else None
+                    fed_reconcile_local(latest, api=api, sub_state=sub, publish=True)
+            except (Stop, OSError, ValueError):
+                pass
+        try:
+            fed_push_peers(fed_load() or snapshot, timeout=8, reconcile=False)
+        except (Stop, OSError, ValueError):
+            pass
+
+    if defer_post:
+        return 200, {"ok": True, "state": response_view}, _post_join
+    _post_join()
+    return 200, {"ok": True, "state": response_view}
+
+
+def fed_handle_sync(headers, body_bytes, nonce_cache, *, api_factory=None, sub_loader=None, reconcile_hook=None, now=None, defer_post=False):
+    now = int(time.time() if now is None else now)
+    if len(body_bytes) > FED_MAX_BODY:
+        return (413, {"error": "payload_too_large"}, None) if defer_post else (413, {"error": "payload_too_large"})
+    try:
+        payload = json.loads(body_bytes.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        return (400, {"error": "invalid_json"}, None) if defer_post else (400, {"error": "invalid_json"})
+    if not isinstance(payload, dict) or not isinstance(payload.get("state"), dict):
+        return (400, {"error": "missing_state"}, None) if defer_post else (400, {"error": "missing_state"})
+    with fed_lock():
+        state = fed_load()
+        if not state:
+            return (404, {"error": "federation_not_configured"}, None) if defer_post else (404, {"error": "federation_not_configured"})
+        code, detail = fed_verify_request(state, "POST", "/_viazen_fed/sync", headers, body_bytes, nonce_cache, now=now)
+        if code != 200:
+            return (code, {"error": detail}, None) if defer_post else (code, {"error": detail})
+        try:
+            remote_state = fed_validate_state(payload["state"])
+            merged, changed = fed_merge_state(state, remote_state, now=now)
+        except Stop as exc:
+            return (403, {"error": str(exc)}, None) if defer_post else (403, {"error": str(exc)})
+        if changed:
+            fed_save(merged)
+        response_view = fed_sync_view(merged)
+        snapshot = json.loads(json.dumps(merged))
+
+    def _post_sync():
+        with _FED_RECONCILE_LOCK:
+            try:
+                latest = fed_load() or snapshot
+                if reconcile_hook is not None:
+                    reconcile_hook(latest)
+                else:
+                    sub = sub_loader() if sub_loader else None
+                    api = api_factory(sub) if api_factory else None
+                    fed_reconcile_local(latest, api=api, sub_state=sub, publish=True)
+            except (Stop, OSError, ValueError):
+                pass
+
+    post_fn = _post_sync if changed else None
+    if defer_post:
+        return 200, {"ok": True, "changed": changed, "state": response_view}, post_fn
+    if post_fn is not None:
+        post_fn()
+    return 200, {"ok": True, "changed": changed, "state": response_view}
+
+
+def make_federation_server(host_addr, port_num, *, api_factory=None, sub_loader=None, reconcile_hook=None):
+    nonce_cache = _FedNonceCache()
+
+    class FederationHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def _send_json(self, code, obj):
+            raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+            self.wfile.flush()
+
+        def do_GET(self):
+            self._send_json(405, {"error": "method_not_allowed"})
+
+        def do_HEAD(self):
+            self._send_json(405, {"error": "method_not_allowed"})
+
+        def do_POST(self):
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(400, {"error": "invalid_content_length"})
+                return
+            if length <= 0 or length > FED_MAX_BODY:
+                self._send_json(413 if length > FED_MAX_BODY else 400, {"error": "invalid_body_size"})
+                return
+            body = self.rfile.read(length)
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/_viazen_fed/join":
+                try:
+                    payload = json.loads(body.decode("utf-8"))
+                except (ValueError, UnicodeError):
+                    self._send_json(400, {"error": "invalid_json"})
+                    return
+                code, resp, post_fn = fed_handle_join(payload, api_factory=api_factory, sub_loader=sub_loader, reconcile_hook=reconcile_hook, defer_post=True)
+                self._send_json(code, resp)
+                if post_fn is not None:
+                    threading.Thread(target=post_fn, daemon=True).start()
+            elif path == "/_viazen_fed/sync":
+                code, resp, post_fn = fed_handle_sync(dict(self.headers.items()), body, nonce_cache, api_factory=api_factory, sub_loader=sub_loader, reconcile_hook=reconcile_hook, defer_post=True)
+                self._send_json(code, resp)
+                if post_fn is not None:
+                    threading.Thread(target=post_fn, daemon=True).start()
+            else:
+                self._send_json(404, {"error": "not_found"})
+
+    class ThreadedFedServer(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    return ThreadedFedServer((host_addr, port_num), FederationHandler)
+
+
+def ensure_federation_service(fed_state):
+    substore_unit(FED_SERVICE, f"""[Unit]
+Description=ViaZen leaderless federation sync daemon
+Requires=viazen-substore.service
+After=viazen-substore.service viazen-aggregate.service network-online.target
+[Service]
+Type=simple
+ExecStart=/usr/bin/env bash {SCRIPT} federation-daemon
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+[Install]
+WantedBy=multi-user.target
+""")
+    operation(["systemctl", "daemon-reload"])
+    operation(["systemctl", "enable", "--now", FED_SERVICE])
+    port_num = fed_state["local_port"]
+    for _ in range(25):
+        try:
+            with socket.create_connection(("127.0.0.1", port_num), timeout=1):
+                return
+        except OSError:
+            time.sleep(0.2)
+    raise Stop("联合同步守护服务未能在规定时间内就绪。")
+
+
+def run_federation_daemon():
+    require_root()
+    state = fed_load()
+    if not state:
+        raise Stop("未找到联合聚合状态文件，无法启动同步守护。")
+    server = make_federation_server("127.0.0.1", state["local_port"])
+    stop_event = threading.Event()
+
+    def _shutdown(_signum, _frame):
+        stop_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    def _sync_loop():
+        if stop_event.wait(5):
+            return
+        while not stop_event.is_set():
+            try:
+                fed_sync_now(force_reconcile=False, timeout=10)
+            except (Stop, OSError, ValueError):
+                pass
+            if stop_event.wait(FED_SYNC_INTERVAL):
+                break
+
+    threading.Thread(target=_sync_loop, daemon=True).start()
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        server.server_close()
+
+
+def fed_choose_local_port():
+    taken = used_ports()
+    p = next((n for n in range(3351, 3400) if n not in taken), None)
+    if p is None:
+        raise Stop("缺少可用的本机联合同步回环端口（3351-3399）。")
+    return p
+
+
+def fed_create_group(group_name="viazen-mesh", *, host_state=None, sub_state=None, api=None, start_service=True):
+    if FEDSTATE.is_file():
+        raise Stop("本机已加入联合聚合组，请直接从菜单 05 → 14 管理。")
+    label, endpoint, native_sub_url = fed_local_identity(host_state, sub_state)
+    now = int(time.time())
+    self_id = secrets.token_hex(12)
+    group_id = secrets.token_hex(16)
+    auth_key = secrets.token_urlsafe(32)
+    local_port = fed_choose_local_port() if start_service else 3351
+    fed_state = {
+        "schema": 1,
+        "group_id": group_id,
+        "group_name": (group_name or "viazen-mesh").strip()[:48] or "viazen-mesh",
+        "self_id": self_id,
+        "local_port": local_port,
+        "members": {
+            self_id: {
+                "member_id": self_id,
+                "label": label,
+                "endpoint": endpoint,
+                "native_sub_url": native_sub_url,
+                "auth_key": auth_key,
+                "joined_at": now,
+                "updated_at": now,
+                "rev": 1,
+                "added_by": self_id,
+            }
+        },
+        "removed": {},
+        "invites": {},
+        "legacy_aliases": {},
+        "peer_health": {},
+    }
+    with fed_lock():
+        fed_save(fed_state)
+    try:
+        if start_service:
+            ensure_federation_service(fed_state)
+        fed_reconcile_local(fed_state, api=api, sub_state=sub_state, publish=True)
+    except (Stop, OSError, ValueError):
+        FEDSTATE.unlink(missing_ok=True)
+        if start_service:
+            operation(["systemctl", "disable", "--now", FED_SERVICE], check=False)
+            (UNITS / FED_SERVICE).unlink(missing_ok=True)
+            operation(["systemctl", "daemon-reload"], check=False)
+        raise
+    return fed_state
+
+
+def fed_join_group(invite_token, *, host_state=None, sub_state=None, api=None, start_service=True, timeout=15):
+    if FEDSTATE.is_file():
+        raise Stop("本机已加入联合聚合组，无需重复加入。")
+    inv = fed_parse_invite(invite_token)
+    label, endpoint, native_sub_url = fed_local_identity(host_state, sub_state)
+    if endpoint == inv["endpoint"]:
+        raise Stop("不能使用本机生成的邀请令牌加入自身。")
+    now = int(time.time())
+    self_id = secrets.token_hex(12)
+    auth_key = secrets.token_urlsafe(32)
+    self_member = {
+        "member_id": self_id,
+        "label": label,
+        "endpoint": endpoint,
+        "native_sub_url": native_sub_url,
+        "auth_key": auth_key,
+        "joined_at": now,
+        "updated_at": now,
+        "rev": 1,
+        "added_by": self_id,
+    }
+    status_code, resp = fed_rpc(
+        inv["endpoint"],
+        "/_viazen_fed/join",
+        {
+            "group_id": inv["group_id"],
+            "invite_id": inv["invite_id"],
+            "secret": inv["secret"],
+            "member": self_member,
+        },
+        timeout=timeout,
+    )
+    if status_code != 200 or not isinstance(resp, dict) or not isinstance(resp.get("state"), dict):
+        err = resp.get("error") if isinstance(resp, dict) else str(resp)
+        raise Stop(f"联合聚合登记被拒绝（HTTP {status_code}：{err}）。")
+    remote_view = fed_validate_state(resp["state"])
+    if remote_view["group_id"] != inv["group_id"] or self_id not in remote_view["members"]:
+        raise Stop("对端返回的联合聚合状态未包含本机身份，已中止。")
+    local_port = fed_choose_local_port() if start_service else 3351
+    fed_state = {
+        **remote_view,
+        "self_id": self_id,
+        "local_port": local_port,
+        "peer_health": {},
+    }
+    fed_register_us_jp_alias(fed_state)
+    with fed_lock():
+        fed_save(fed_state)
+    try:
+        if start_service:
+            ensure_federation_service(fed_state)
+        fed_reconcile_local(fed_state, api=api, sub_state=sub_state, publish=True)
+    except (Stop, OSError, ValueError):
+        FEDSTATE.unlink(missing_ok=True)
+        if start_service:
+            operation(["systemctl", "disable", "--now", FED_SERVICE], check=False)
+            (UNITS / FED_SERVICE).unlink(missing_ok=True)
+            operation(["systemctl", "daemon-reload"], check=False)
+        raise
+    # Push state to all peers so any peer missed by anchor's async push converges immediately.
+    fed_state, _, _ = fed_push_peers(fed_state, timeout=10, reconcile=True, api=api, sub_state=sub_state)
+    return fed_state
+
+
+def fed_remove_member(target_id, *, reason="permanent-removal", api=None, sub_state=None, push=True):
+    now = int(time.time())
+    with fed_lock():
+        state = fed_load()
+        if not state:
+            raise Stop("本机尚未加入联合聚合组。")
+        if target_id not in (state.get("members") or {}):
+            raise Stop("未在有效成员名单中找到该成员。")
+        state["members"].pop(target_id, None)
+        state.setdefault("removed", {})[target_id] = {
+            "removed_at": now,
+            "removed_by": state["self_id"],
+            "reason": reason[:128],
+        }
+        fed_save(state)
+    reconcile_res = fed_reconcile_local(state, api=api, sub_state=sub_state, publish=True)
+    failed = []
+    if push and state["self_id"] in state["members"]:
+        state, failed, _ = fed_push_peers(state, timeout=10, reconcile=True, api=api, sub_state=sub_state)
+    return state, failed, reconcile_res
+
+
+def fed_restore_state(fed_restore, target_state, sub_state):
+    fed_state = fed_validate_state(fed_restore)
+    self_id = fed_state.get("self_id")
+    if self_id and self_id in fed_state.get("members", {}):
+        label, endpoint, native_sub_url = fed_local_identity(target_state, sub_state)
+        row = fed_state["members"][self_id]
+        if row.get("endpoint") != endpoint or row.get("native_sub_url") != native_sub_url or row.get("label") != label:
+            row["label"] = label
+            row["endpoint"] = endpoint
+            row["native_sub_url"] = native_sub_url
+            row["rev"] = int(row.get("rev", 1)) + 1
+            row["updated_at"] = int(time.time())
+    if "local_port" not in fed_state or fed_state["local_port"] in used_ports():
+        fed_state["local_port"] = fed_choose_local_port()
+    with fed_lock():
+        fed_save(fed_state)
+    ensure_federation_service(fed_state)
+    fed_reconcile_local(fed_state, sub_state=sub_state, publish=True)
+    return fed_state
+
+
+def fed_diagnostics(sub_state):
+    state = fed_load()
+    if not state:
+        print("当前为独立部署模式（未加入联合聚合组）。")
+        return
+    print(f"联合聚合组：{state['group_name']} · Group ID {state['group_id']}")
+    print(f"守护服务 {FED_SERVICE}：{'运行中' if active(FED_SERVICE) else '未运行'} · 回环端口 127.0.0.1:{state['local_port']}")
+    slugs = fed_member_slugs(state)
+    print(f"有效成员 {len(state['members'])} 个 · 永久移除墓碑 {len(state['removed'])} 条")
+    health = state.get("peer_health") or {}
+    for mid, slug in slugs.items():
+        m = state["members"][mid]
+        tag = "（本机）" if mid == state["self_id"] else ""
+        h = health.get(mid) or {}
+        if mid == state["self_id"]:
+            st_txt = "本机主控无关（无永久主节点）"
+        elif h.get("last_ok"):
+            st_txt = f"最近成功 {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(h['last_ok']))} · 连续失败 {h.get('failures',0)}"
+        elif h.get("last_error"):
+            st_txt = f"未连通（{h['last_error']}）"
+        else:
+            st_txt = "尚未探测"
+        print(f"  - {slug} [{mid[:8]}]{tag} · {m['endpoint']} · {st_txt}")
+    pub = sub_state.get("publication") or {}
+    if pub.get("domain") and pub.get("port"):
+        try:
+            ctx = FED_SSL_CONTEXT if FED_SSL_CONTEXT is not None else ssl.create_default_context()
+            with ctx.wrap_socket(socket.create_connection(("127.0.0.1", pub["port"]), timeout=6), server_hostname=pub["domain"]) as sock:
+                sock.sendall(f"GET /_viazen_fed/sync HTTP/1.1\r\nHost: {url_host(pub['domain'])}:{pub['port']}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                reply = http.client.HTTPResponse(sock)
+                reply.begin()
+                print(f"本机 Nginx /_viazen_fed/sync GET 隔离检测：HTTP {reply.status}（预期 405）")
+        except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+            print("本机 Nginx /_viazen_fed/sync 检测异常：", exc)
+
+
+def federation_menu(sub_state, api):
+    print("\n多 VPS 联合聚合管理（无永久主节点 · 自动双向同步）")
+    state = fed_load() if FEDSTATE.is_file() else None
+    if not state:
+        print("当前状态：独立部署（仅本机聚合）")
+        choice = menu_choice("1 创建联合聚合组，2 加入已有联合聚合组，0 返回", range(3), 0)
+        if choice == "0":
+            return
+        if choice == "1":
+            gname = ask("联合聚合组名称", "viazen-mesh")
+            fed_state = fed_create_group(gname, sub_state=sub_state, api=api)
+            print(f"已创建联合聚合组 {fed_state['group_name']}（Group ID：{fed_state['group_id']}）。")
+            print("已自动发布稳定全部成员联合集合 viazen-all（后续增减成员时地址与密钥不变）。")
+            if confirm("现在生成首个一次性加入邀请令牌（30 分钟有效）"):
+                with fed_lock():
+                    cur = fed_load()
+                    tok, iid, exp = fed_create_invite(cur)
+                    fed_save(cur)
+                print(f"\n一次性邀请令牌（有效期至 {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(exp))}，使用一次即失效）：")
+                print(tok)
+                print("请在新 VPS 的菜单 01 或菜单 05 → 14 → 2 粘贴此令牌即可自动双向登记。")
+        elif choice == "2":
+            token = getpass.getpass("粘贴已有成员生成的一次性邀请令牌（不回显）：").strip()
+            fed_state = fed_join_group(token, sub_state=sub_state, api=api)
+            slugs = fed_member_slugs(fed_state)
+            print(f"已加入联合聚合组 {fed_state['group_name']}！当前成员：{', '.join(slugs.values())}")
+            print("本机与全部已有成员已自动完成来源、独立集合及 viazen-all 联合集合同步。")
+        return
+    slugs = fed_member_slugs(state)
+    print(f"当前联合组：{state['group_name']} · 成员 {len(state['members'])} 台（{', '.join(slugs.values())}）· 守护 {'运行中' if active(FED_SERVICE) else '未运行'}")
+    choice = menu_choice("1 查看成员与同步状态，2 生成一次性加入邀请，3 立即全组同步，4 永久移除成员，5 刷新核对集合格式，6 查看联合链接及二维码，7 撤销未使用邀请，8 联合诊断，0 返回", range(9), 0)
+    if choice == "0":
+        return
+    if choice == "1" or choice == "8":
+        fed_diagnostics(sub_state)
+    elif choice == "2":
+        ttl_min = ask("邀请有效期（分钟，5-120）", "30")
+        if not re.fullmatch(r"[0-9]{1,3}", ttl_min) or not 5 <= int(ttl_min) <= 120:
+            raise Stop("邀请有效期须在 5 至 120 分钟之间。")
+        with fed_lock():
+            cur = fed_load()
+            tok, iid, exp = fed_create_invite(cur, ttl=int(ttl_min) * 60)
+            fed_save(cur)
+        fed_push_peers(cur, timeout=8, reconcile=False)
+        print(f"\n一次性邀请令牌（ID {iid}，有效期至 {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(exp))}）：")
+        print(tok)
+        print("该令牌仅限单台新 VPS 使用一次，使用后自动作废。")
+    elif choice == "3":
+        cur = fed_sync_now(force_reconcile=True, api=api, sub_state=sub_state)
+        print(f"全组同步与本地集合校准完成。当前有效成员：{', '.join(fed_member_slugs(cur).values())}")
+    elif choice == "4":
+        ordered = list(slugs.items())
+        for idx, (mid, slug) in enumerate(ordered, 1):
+            mark = "（本机）" if mid == state["self_id"] else ""
+            print(f"{idx}. {slug} [{mid[:8]}]{mark} · {state['members'][mid]['endpoint']}")
+        pick = ask("输入要永久移除的成员编号")
+        if not re.fullmatch(r"[1-9][0-9]*", pick) or not 1 <= int(pick) <= len(ordered):
+            raise Stop("成员编号无效。")
+        target_id, target_slug = ordered[int(pick) - 1]
+        if target_id == state["self_id"]:
+            print("警告：永久移除本机后，本机将被其余成员撤销同步权限且无法凭原身份重新加入。")
+        if not confirm(f"确认永久移除成员 {target_slug} [{target_id[:8]}]？移除后其认证立即失效且历史备份无法复活"):
+            return
+        cur, failed, res = fed_remove_member(target_id, api=api, sub_state=sub_state, push=True)
+        print(f"已永久移除 {target_slug}。本机已清理集合：{', '.join(res.get('removed_collections') or ['无'])}；保留剩余成员订阅地址与密钥不变。")
+        if failed:
+            print(f"提示：有 {len(failed)} 台成员当前离线，待其恢复上线后将自动接收移除墓碑。")
+    elif choice == "5":
+        cols = list(sub_state.get("fed_managed_collections") or ["viazen-all"])
+        for col in cols:
+            print(f"\n--- 核对联合集合 {col} ---")
+            try:
+                inspect_aggregate_formats(api, col)
+            except (Stop, OSError, ValueError) as exc:
+                print(f"集合 {col} 核对提示：{exc}")
+    elif choice == "6":
+        pub = json.loads(SUBSTATE.read_text()).get("publication", {})
+        cols = [c for c, item in (pub.get("collections") or {}).items() if item.get("enabled")]
+        if not cols:
+            raise Stop("当前无已发布的正式聚合集合。")
+        name = cols[0] if len(cols) == 1 else ask("选择集合：" + "、".join(cols), "viazen-all" if "viazen-all" in cols else cols[0])
+        if name not in cols:
+            raise Stop("集合未发布。")
+        if confirm("在当前可信终端显示正式聚合私密地址与二维码"):
+            show_aggregate(pub, name)
+    elif choice == "7":
+        with fed_lock():
+            cur = fed_load()
+            count = 0
+            for inv in (cur.get("invites") or {}).values():
+                if not inv.get("used_by") and not inv.get("revoked"):
+                    inv["revoked"] = True
+                    count += 1
+            fed_save(cur)
+        fed_push_peers(cur, timeout=8, reconcile=False)
+        print(f"已撤销 {count} 条未使用邀请并通知其余在线成员。")
+
+
+def substore_info():
+    require_root()
+    print("Sub-Store 聚合中心")
+    choice=menu_choice("1 安装，2 连接现有，3 添加来源，4 合并集合，5 验证刷新，6 管理，7 发布私密 HTTPS，8 删除来源，9 添加同机 S-UI，10 独立 HTTPS 后台，11 查看正式聚合链接及二维码，12 后台网页加载诊断，13 原同机来源即时刷新，14 多 VPS 联合聚合管理，0 返回",range(15),0)
+    if choice=="0":
+        return
+    if choice=="1":
+        substore_install()
+        return
+    if choice=="2":
+        substore_connect()
+        return
+    if not SUBSTATE.is_file():
+        raise Stop("请先安装或连接官方 Sub-Store。")
+    state=json.loads(SUBSTATE.read_text())
+    api=SubStore(state)
+    if choice=="3":
+        sub_source(api)
+    elif choice=="4":
+        sub_collection(api)
+    elif choice=="5":
+        name=ask("要刷新验证的集合")
+        if not SUB_SLUG.fullmatch(name):
+            raise Stop("集合标识不合规。")
+        inspect_aggregate_formats(api,name)
+    elif choice=="6":
+        for row in api.call("/api/subs"):
+            print(row["name"])
+        if confirm("在当前可信 SSH 终端显示后台接入信息"):
+            if STATE.exists() and (entry:=current().get("store_admin")):
+                show_store_admin(entry,state)
+                if (STORE_ADMIN_PASSWORD.is_file() and not STORE_ADMIN_PASSWORD.is_symlink() and
+                        STORE_ADMIN_PASSWORD.stat().st_uid==0 and not STORE_ADMIN_PASSWORD.stat().st_mode&0o077 and
+                        sys.stdin.isatty() and confirm("在未录屏的可信终端显示一次性保存的 Sub-Store 首次密码")):
+                    print("独立账号 viazen-store，密码",STORE_ADMIN_PASSWORD.read_text().strip())
+                    if confirm("已保存密码，清除本机临时记录"):
+                        STORE_ADMIN_PASSWORD.unlink()
+            print(f"使用 ssh -NT -L {state['port']}:127.0.0.1:{state['port']} 用户@服务器")
+            print(f"网页 http://127.0.0.1:{state['port']}/ ，本机 API 前缀 /{state['prefix']}")
+            pub=state.get("publication",{})
+            for name,item in pub.get("collections",{}).items():
+                if item.get("enabled"):
+                    labels=["uri","uri-base64","mihomo-provider","substore-json",*item.get("formats",[])]
+                    if "formats" in item:
+                        labels.append("mihomo")
+                    for label in labels:
+                        print(name,label,aggregate_url(pub,name,label))
+    elif choice=="7":
+        substore_publish(state,api)
+    elif choice=="9":
+        substore_local_bridge(state,api)
+    elif choice=="10":
+        substore_admin(current(),state)
+    elif choice=="12":
+        substore_web_diagnostics(state)
+    elif choice=="13":
+        if confirm("仅调整受管同机来源即时刷新及受管旧自建 VPS 来源 Naive 转换（保留原缓存策略、地址、集合、自定义规则与第三方来源）"):
+            if state.get("bridge"):
+                refresh_local_source(state,api,current())
+            upgraded,skipped,unmanaged=upgrade_substore_sources(api,state)
+            print("受管自建来源继承完成。已更新：",",".join(upgraded) or "无","；已就绪：",",".join(skipped) or "无")
+            if unmanaged:
+                print("已跳过非 ViaZen 受管或用户自定义同名来源（保持原样）：",",".join(unmanaged))
+    elif choice=="14":
+        federation_menu(state,api)
+    elif choice=="11":
+        publication=state.get("publication",{})
+        records=publication.get("collections",{})
+        names=[name for name,item in records.items() if item.get("enabled")]
+        if not names or not active("viazen-aggregate.service"):
+            raise Stop("没有正在运行的正式聚合下载。")
+        name=names[0] if len(names)==1 else ask("选择已发布集合："+"、".join(names))
+        if name not in names:
+            raise Stop("集合未发布。")
+        try:
+            check_public_subscription(aggregate_url(publication,name,"uri"),dns_addresses(publication["domain"]))
+        except Stop as error:
+            print("当前服务器未能复验该下载。请从目标客户端所在网络核对。",error)
+        if confirm("在当前可信终端显示正式聚合的私密地址和二维码"):
+            show_aggregate(publication,name)
+    elif choice=="8":
+        rows=api.call("/api/subs")
+        for item in rows:
+            print(item["name"])
+        name=ask("要删除的来源完整标识")
+        if name not in {item["name"] for item in rows}:
+            raise Stop("未找到该来源。")
+        if any(name in item.get("subscriptions",[]) for item in api.call("/api/collections")):
+            raise Stop("来源仍在集合中，请先更新相应集合。")
+        if confirm("从官方 Sub-Store 删除来源 "+name):
+            api.call("/api/sub/"+urllib.parse.quote(name,safe=""),"DELETE")
+            if name in {item["name"] for item in api.call("/api/subs")}:
+                raise Stop("来源删除未通过实际回读。")
+            if name in (state.get("managed_vps_sources") or []):
+                state["managed_vps_sources"]=[item for item in state["managed_vps_sources"] if item!=name]
+                atomic(SUBSTATE,json.dumps(state))
+            print("来源已删除。")
+
+
+def overview(state,*,ssh_instructions=True):
+    status()
+    print("服务器地址",state["address"])
+    if state.get("public") and not state.get("staged") and active("s-ui.service") and active("viazen-guard.service"):
+        print("核心服务及原生 HTTPS 订阅已通过本机检查。")
+    print("固定组件 S-UI",SUI_VERSION,"sing-box",CORE_VERSION)
+    print("防火墙", "默认拒绝" if state.get("strict_firewall") else "项目端口隔离",
+          "防护服务", "运行" if active("viazen-guard.service") else "异常")
+    jail=shutil.which("fail2ban-client")
+    print("SSH 登录防爆破", "sshd jail 运行" if jail and operation([jail,"status","sshd"],check=False).returncode==0 else "未确认启用")
+    if shutil.which("sysctl"):
+        print("TCP 拥塞控制",output(["sysctl","-n","net.ipv4.tcp_congestion_control"]))
+    sockets=listeners()
+    for tag,item in state.get("access",{}).items():
+        proto=item["transport"]
+        types=("tcp","udp") if proto=="both" else (proto,)
+        live=all((kind,item["port"]) in sockets for kind in types)
+        print(tag,item["role"],proto,item["port"],"本机监听" if live else "缺少监听")
+    if ssh_instructions:
+        panel_info(state,authorization=False)
+    if gate:=state.get("remote_panel"):
+        print("HTTPS 后台",f"https://{gate['domain']}:{gate['port']}/{state['panel_path']}/")
+    if SUBSTATE.is_file():
+        sub=json.loads(SUBSTATE.read_text())
+        print("Sub-Store 经 SSH 隧道访问",f"http://127.0.0.1:{sub['port']}/","管理前缀见菜单 05 → 6")
+        if entry:=state.get("store_admin"):
+            print("Sub-Store HTTPS 管理",f"https://{entry['domain']}:{entry['port']}/","完整地址见菜单 05 → 6")
+        print("已配置集合",list(sub.get("publication",{}).get("collections",{})))
+    print("订阅", "菜单 03 查看私密 HTTPS" if state.get("public") else "尚无可信 HTTPS；菜单 03 查看轻量节点 URI，二维码见官方面板")
+    if state.get("public"):
+        print("网页订阅：S-UI 客户端列表 → 二维码 → 点击对应的订阅二维码复制；链接页可复制单节点。")
+    print("账号维护见菜单 04，SSH 和端口见菜单 08。请在云安全组核对上列节点端口。")
+    if state.get("certificate_source"):
+        print(output(["openssl","x509","-in",CERTS/"fullchain.pem","-noout","-enddate"]))
+        renew_check(state)
+
+
+def delivery_plan_status(state,sockets,services,sub):
+    task=state.get("wizard",{})
+    if modes:=task.get("modes"):
+        missing=list(missing_plan(state,modes))
+        if missing:
+            print("[待续接]", "、".join(missing),"· 见 01")
+    selected=set(task.get("roles",[]))
+    nodes=state.get("access",{}).values()
+    shown=False
+    for role in ENTRY_NAMES:
+        if role=="direct":
+            continue
+        items=[item for item in nodes if item["role"]==role]
+        if not items and role not in selected:
+            continue
+        ready=services["S-UI"] and bool(items) and all(delivery_listener_ready(item,sockets) for item in items)
+        print(ENTRY_NAMES[role],"[本机已就绪]" if ready else "[待处理]","· 见 06")
+        shown=True
+    if task and not shown:
+        print("追加入口 [未选择]")
+    for title,planned,configured,unit,menu in (
+            ("S-UI HTTPS 后台",task.get("admin"),state.get("native_admin") or state.get("remote_panel"),
+             "s-ui.service" if state.get("native_admin") else "viazen-remote-panel.service","04 → 3"),
+            ("Sub-Store HTTPS 后台",task.get("store_admin"),state.get("store_admin"),STORE_ADMIN_SERVICE,"05 → 10")):
+        if planned or configured:
+            listening=configured and ("tcp",configured.get("port",state.get("panel_port"))) in sockets
+            print(title,"[本机已就绪]" if listening and active(unit) else "[待处理]","· 见",menu)
+    if task.get("substore"):
+        print("计划内 Sub-Store", "[本机已就绪]" if sub and services["Sub-Store"] else "[待处理]", "· 见 05")
+    if plan:=task.get("aggregate"):
+        print("计划集合",plan["collection"],"[本机已就绪]" if published_aggregate(plan) else "[待处理]","· 见 05 → 11")
+
+
+def delivery_listener_ready(item,sockets):
+    types=("tcp","udp") if item["transport"]=="both" else (item["transport"],)
+    return all((kind,item["port"]) in sockets for kind in types)
+
+
+def delivery_center(state):
+    print(f"ViaZen {RELEASE} · {state['label'].upper()} · {'、'.join(selected_addresses(state))}")
+    print("节点域名",state["domain"],"订阅域名",sub_host(state),"部署阶段",deployment_stage(state))
+    sockets=listeners()
+    for tag,item in state.get("access",{}).items():
+        ready=delivery_listener_ready(item,sockets)
+        print(tag,item["transport"].upper(),item["port"],"[已监听]" if ready else "[需检查监听]")
+    print("已登记节点",len(state.get("plan",{})),"· 公网实际业务请在客户端验证")
+    services={key:active(unit) for key,unit in (("S-UI","s-ui.service"),("基础防护","viazen-guard.service"),
+                                              ("Sub-Store","viazen-substore.service"))}
+    for key,running in services.items():
+        print(key,"[运行中]" if running else "[未运行]")
+    mode="官方原生 HTTPS" if state.get("native_admin") else (
+        "Nginx 白名单" if state["remote_panel"].get("network") else "Nginx 双层认证") if state.get("remote_panel") else "仅 SSH"
+    print("后台认证",mode,"· 密码修改与重置 04 → 2")
+    print("官方订阅","[已交付]" if state.get("public") else "[待可信 HTTPS]")
+    print("兼容订阅","[待同步]" if state.get("xray_sync_pending") else
+          "[已交付]" if state.get("xray_verified") else "[未交付]")
+    if state.get("staged"):
+        print("[隔离中] 上次节点批次需要核对，见 11 → 4。")
+    sub=json.loads(SUBSTATE.read_text()) if SUBSTATE.is_file() else {}
+    delivery_plan_status(state,sockets,services,sub)
+    publication=sub.get("publication",{})
+    collections=[k for k,v in publication.get("collections",{}).items() if v.get("enabled")]
+    print("正式聚合", "、".join(collections) if collections and active("viazen-aggregate.service") else "[未就绪]")
+    choice=menu_choice("1 后台地址与账号；2 普通／兼容订阅、单节点及二维码；3 聚合订阅及二维码；0 返回",range(4),0)
+    if choice=="0":
+        return
+    if not sys.stdin.isatty():
+        raise Stop("请在可信 SSH 终端查看私密交付。")
+    if choice=="2":
+        show_links(state,select=True)
+    elif choice=="3":
+        if not collections or not active("viazen-aggregate.service"):
+            raise Stop("没有就绪的正式聚合入口。")
+        for number,name in enumerate(collections,1):
+            print(number,name)
+        if len(collections)==1:
+            name=collections[0]
+        else:
+            selected=int(menu_choice("选择集合编号，0 返回",range(len(collections)+1),0))
+            if not selected:
+                return
+            name=collections[selected-1]
+        if confirm("在当前可信终端显示私密聚合订阅和二维码"):
+            show_aggregate(publication,name)
+    elif confirm("在未录屏的可信终端显示后台私密路径和初始凭据"):
+        panel_info(state,authorization=False)
+        reveal_initial(state)
+        if gate:=state.get("remote_panel"):
+            print(f"S-UI Nginx 入口 https://{url_host(gate['domain'])}:{gate['port']}/{state['panel_path']}/")
+            if not gate.get("network"):
+                print("独立外层账号 viazen-gate；密码无法反查，见 04 → 3。")
+        if sub and (entry:=state.get("store_admin")):
+            show_store_admin(entry,sub)
+            if not entry.get("network"):
+                password=private_record(STORE_ADMIN_PASSWORD)
+                print("独立账号 viazen-store。",("首次密码 "+password.strip()) if password else
+                      "首次密码记录不可用。请使用已有密码，维护入口见 05 → 10。")
+        elif sub:
+            port_number=sub["port"]
+            print(f"Sub-Store SSH 入口：ssh -NT -L {port_number}:127.0.0.1:{port_number} 用户@服务器")
+            print(f"隧道页面 http://127.0.0.1:{port_number}/?"+urllib.parse.urlencode({"magicpath":sub["prefix"]}))
+
+
+def private_record(path,*,limit=4096):
+    if path.is_symlink() or not path.is_file():
+        return None
+    info=path.stat()
+    if info.st_uid!=0 or info.st_mode&0o077 or info.st_size>limit:
+        return None
+    return path.read_text()
+
+
+def initial_admin_record():
+    source=(private_record(BASE/"initial-admin") or "").splitlines()
+    if len(source)==2 and all(source):
+        return tuple(source)
+    return None
+
+
+def admin_request(opener,state,route,form):
+    origin=panel_origin(state)
+    request=urllib.request.Request(origin+"/"+state["panel_path"]+"/api/"+route,
+                                   data=urllib.parse.urlencode(form).encode(),headers={"Origin":origin})
+    try:
+        with opener.open(request,timeout=10) as reply:
+            body=json.loads(reply.read(65536))
+    except (ValueError,OSError):
+        raise Stop("官方面板账户接口不可用。请先确认 S-UI 和后台证书。") from None
+    if not isinstance(body,dict) or body.get("success") is not True:
+        raise Stop("官方面板未确认账户或密码。请核对当前账号，必要时用菜单 04 → 2 重置。")
+
+
+def verify_admin_login(state,name,password):
+    admin_request(panel_opener(state,cookies=True),state,"login",{"user":name,"pass":password})
+
+
+def change_admin(state,name,password,new):
+    opener=panel_opener(state,cookies=True)
+    admin_request(opener,state,"login",{"user":name,"pass":password})
+    admin_request(opener,state,"changePass",{"oldPass":password,"newUsername":name,"newPass":new})
+    verify_admin_login(state,name,new)
+
+
+def reveal_initial(state):
+    credentials=initial_admin_record()
+    if not credentials:
+        print("没有可安全展示的初装记录。当前密码无法从数据库反查。请使用已有密码或到 04 → 2 重置。")
+        return
+    try:
+        verify_admin_login(state,*credentials)
+    except Stop as exc:
+        print("未展示初装记录，本次无法确认它仍有效。",exc)
+        return
+    print("S-UI 官方账号",credentials[0],"初始密码",credentials[1])
+
+
+def show_initial(state):
+    action=ask("1 查看初始账号；2 忘记密码，官方 CLI 重置；3 使用原密码修改；0 返回",1)
+    if action=="3":
+        require_root()
+        verify_sui_version()
+        name=ask("当前管理员名")
+        password=getpass.getpass("当前管理员密码（不回显）：")
+        new=getpass.getpass("新密码（至少 16 个字符，不回显）：")
+        if len(new)<16 or new!=getpass.getpass("再次输入新密码：") or new==password:
+            raise Stop("新密码不满足长度、与旧密码不同和两次输入一致的要求。")
+        if not confirm("使用 S-UI 官方账户接口修改密码"):
+            return
+        change_admin(state,name,password,new)
+        (BASE/"initial-admin").unlink(missing_ok=True)
+        print("密码已修改。请使用新密码重新登录后台。")
+        return
+    if action=="2":
+        require_root()
+        verify_sui_version()
+        user=ask("重置后的管理员名")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}",user) or not confirm("重置首位 S-UI 管理员并在当前终端显示新密码"):
+            return
+        official_backup()
+        state["admin_locked"]=True
+        refresh_guard(state)
+        save(state)
+        (BASE/"initial-admin").unlink(missing_ok=True)
+        temporary=secrets.token_urlsafe(32)
+        password=secrets.token_urlsafe(32)
+        result=as_sui("admin","-username",user,"-password",temporary)
+        if b"reset admin credentials success" not in result.stdout:
+            raise Stop("官方 CLI 未确认密码更新。")
+        change_admin(state,user,temporary,password)
+        state.pop("admin_locked")
+        if state["phase"]=="安装准备":
+            state["phase"]="等待官方 API 授权"
+        refresh_guard(state)
+        save(state)
+        print("管理员",user,"新密码",password)
+        return
+    if action!="1":
+        return
+    if not sys.stdin.isatty():
+        raise Stop("请在可信 SSH 终端查看。")
+    if confirm("在当前 SSH 终端显示经官方登录验证的初始账户"):
+        reveal_initial(state)
+        if (BASE/"initial-admin").exists() and confirm("已安全保存或已改密，删除此处初始密码记录"):
+            (BASE/"initial-admin").unlink()
+
+
+def cleanup_entry(state):
+    if not confirm("仅移除 ViaZen 独立命令入口（面板、数据库和防护规则继续运行）"):
+        return
+    if str(state.get("certificate_source","")).startswith("viazen-") or active("viazen-acme.timer"):
+        raise Stop("当前证书续期依赖该入口，请完成钩子迁移后再移除。")
+    SCRIPT.unlink(missing_ok=True)
+    print("ViaZen 的系统入口已移除，文件和服务可继续从官方面板维护。")
+
+
+def entry_options(state,role):
+    if role=="cdn" and ":" in state["address"]:
+        raise Stop("当前 CDN 严格回源需要 IPv4。仅 IPv6 可选直连或已有 Named Tunnel。")
+    zone=state.get("zone","")
+    label=state["label"]
+    suggested=f"{role}-{label}.{zone}" if zone else None
+    name=host(ask(ENTRY_NAMES[role]+" 子域名",suggested))
+    protect_domain(name)
+    names={state["domain"],sub_host(state),*(item["host"] for key,item in state.get("ingress",{}).items() if key!=role)}
+    if name in names:
+        raise Stop("可选入口须使用独立节点域名。")
+    if zone and not name.endswith("."+zone):
+        raise Stop("请使用该向导配置区域内的独立子域名。")
+    local_port=port(ask("HTTPS 回源端口",8443 if role=="cdn" else 24490))
+    listen=direct_listen(state) if role=="domain" else "127.0.0.1" if role=="tunnel" else "0.0.0.0"
+    entry={"host":name,"port":local_port,"listen":listen}
+    if role=="cdn" and local_port not in CDN_PORTS:
+        raise Stop("请选择 Cloudflare 支持且可用的 HTTPS 高端口。")
+    if role=="tunnel":
+        value=ask("已存在命名 Tunnel UUID")
+        attempt=str(uuid.UUID(value))
+        if attempt!=value.lower():
+            raise Stop("Tunnel UUID 格式不正确。")
+        entry["tunnel"]=attempt
+        entry["config"]=str(Path(ask("现有 cloudflared JSON 的绝对路径")))
+        print(f"路由目标为 https://127.0.0.1:{local_port}，originServerName 为 {name}。")
+        print("使用预配的官方 cloudflared 连接器，不创建 Tunnel 账户或凭据。")
+    return entry
+
+
+DNS_ROLE_PREFIXES=("sub-","cdn-","admin-","store-","merge-","tunnel-")
+
+
+def server_identity(zone):
+    for source,path in (("dmi","/sys/class/dmi/id/product_uuid"),("machine","/etc/machine-id")):
+        try:
+            raw=uuid.UUID(Path(path).read_text().strip())
+        except (OSError,ValueError):
+            continue
+        if raw.int not in (0,2**128-1):
+            return hashlib.sha256(f"viazen-host-v1:{zone}:{source}:{raw.hex}".encode()).hexdigest()[:24]
+    raise Stop("系统未提供可用的服务器身份，自动 DNS 已停止。可使用手工 DNS 或高级入口。")
+
+
+def dns_identity(record):
+    comment=record.get("comment") or ""
+    marker=re.fullmatch(r"ViaZen [a-z0-9-]+ \| [a-z,-]+ \| host:([0-9a-f]{24})",comment)
+    return marker[1] if marker else ""
+
+
+def region_label(region,zone,token,*,address,address6=None,identity,clean=False):
+    route=cf_route(zone,token)
+    tagged=cloudflare(token,"GET",route+"?"+urllib.parse.urlencode(
+        {"comment.contains":" | host:"+identity,"per_page":100}))
+    requested={ip_identity(value) for value in (address,address6) if value}
+    by_address=[cloudflare(token,"GET",route+"?"+urllib.parse.urlencode(
+        {"type":"AAAA" if value.version==6 else "A","content.exact":str(value),"per_page":100}))
+        for value in sorted(requested,key=lambda item:item.version)]
+    if any(len(group)>=100 for group in (tagged,*by_address)):
+        raise Stop("同身份或同地址记录过多，需核对归属后再规划。")
+    known=set()
+    uncertain=set()
+    for item in [*tagged,*(item for group in by_address for item in group)]:
+        name=item.get("name","")
+        if not name.endswith("."+zone):
+            continue
+        head=name[:-(len(zone)+1)]
+        prefix=next((p for p in DNS_ROLE_PREFIXES if head.startswith(p)),"")
+        label=head[len(prefix):]
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,24}",label):
+            continue
+        marker=dns_identity(item)
+        if marker==identity:
+            known.add(label)
+        elif item.get("type") in ("A","AAAA") and ip_identity(item.get("content")) in requested:
+            if not prefix or prefix=="sub-" or re.fullmatch(re.escape(region)+r"[0-9]{2}",label):
+                uncertain.add(label)
+    if clean and (known or uncertain):
+        raise Stop("从零部署仍找到本机或同地址的历史记录。请先按单独批准的清单处理。")
+    if len(known)==1 and not (uncertain-known):
+        return next(iter(known)),False
+    if known or uncertain:
+        candidates=known|uncertain
+        print("发现以下需确认归属的编号：", "、".join(sorted(candidates)))
+        chosen=ask("选择一个已确认属于当前 VPS 的原编号；输入 new 安排新的独立编号")
+        if chosen in candidates:
+            return chosen,True
+        if chosen!="new":
+            raise Stop("服务器归属未确认，已停止本次 DNS 规划。")
+    for number in range(1,100):
+        label=f"{region}{number:02d}"
+        if len(label)>25:
+            break
+        names=(f"{prefix}{label}.{zone}" for prefix in ("",*DNS_ROLE_PREFIXES))
+        if not any(cloudflare(token,"GET",route+"?"+urllib.parse.urlencode({"name":name,"per_page":100})) for name in names):
+            return label,False
+    raise Stop("该地区编号没有可用候选。")
+
+
+def smart_dns_records(state):
+    task=state["wizard"]
+    roles=["direct","subscription",*task["roles"]]
+    for option,role in (("admin","panel"),("store_admin","store-admin"),("aggregate","aggregate")):
+        if task.get(option):
+            roles.append(role)
+    return dns_plan(state,roles)
+
+
+class SmartDNS:
+    """One deployment's DNS plan and monotonic wait budget."""
+    def __init__(self,state,token):
+        self.zone=state["zone"]
+        self.token=token
+        self.auto=state["wizard"]["auto_dns"]
+        self.legacy=state["wizard"].get("dns_legacy_ids")
+        self.records={}
+        for record in smart_dns_records(state):
+            self.records.setdefault(record["name"],[]).append(record)
+        self.clock=time.monotonic
+        self.sleep=time.sleep
+        now=self.clock()
+        self.deadline=now+2400
+        self.limits={}
+        self.wait_started={}
+        self.initial_negative={}
+        self.servers=None
+        self.ns_until=0
+        self.ready={}
+        self.readback={}
+        self.blocked={}
+        self.retry={}
+        self.pending=set()
+
+    def prepare(self,state):
+        if PROGRESS is not None and self.auto:
+            PROGRESS.set("dns_create","running")
+        if "cdn" in state["wizard"]["roles"]:
+            name=ingress(state,"cdn")["host"]
+            try:
+                if self.auto:
+                    dns_api_plan(self.zone,self.records[name],self.token,write=False,allow_missing=True,legacy_ids=self.legacy)
+                if self.auto and state["wizard"].get("cdn_rule_write"):
+                    check_planned_cdn(state,self.token,configure=True)
+                else:
+                    check_planned_cdn(state,self.token)
+            except (Stop,OSError) as exc:
+                self.blocked[name]=str(exc)
+                print("[CDN 前置条件]",name,exc)
+                if PROGRESS is not None:
+                    PROGRESS.set("cdn","pending",detail="权限或区域条件不足")
+        if self.auto:
+            total_groups=len(self.records)
+            done_groups=0
+            for name,records in self.records.items():
+                if name in self.blocked:
+                    continue
+                try:
+                    dns_api_plan(self.zone,records,self.token,write=True,legacy_ids=self.legacy)
+                    self.readback[name]=self.clock()+300
+                    done_groups+=1
+                    print_step_progress("Cloudflare DNS 记录创建",done_groups,total_groups,name)
+                except CloudflareAuthorization as exc:
+                    if PROGRESS is not None:
+                        PROGRESS.set("dns_create","failed",detail="DNS 写权限不足")
+                    raise Stop(f"{exc} 请核对目标区域 DNS Edit 后从菜单 01 续接。") from None
+                except (Stop,OSError) as exc:
+                    self.blocked[name]=str(exc)
+                    print("[DNS 计划待处理]",name,exc)
+            if PROGRESS is not None:
+                PROGRESS.set("dns_create","done" if done_groups==total_groups else "pending",
+                             percent=done_groups*100/total_groups,detail=f"{done_groups}/{total_groups}")
+
+    def require(self,domain,matches,expected):
+        records=self.records[domain]
+        proxied=records[0]["proxied"]
+        if (expected is None)!=proxied or (not proxied and expected!={r["content"] for r in records}):
+            raise Stop(f"{domain} 的 DNS 检查条件与已确认部署计划冲突。")
+        if domain in self.blocked:
+            raise Stop(self.blocked[domain])
+        now=self.clock()
+        if domain in self.ready:
+            expires,addresses=self.ready[domain]
+            if expires>now and matches(addresses):
+                return set(addresses)
+            del self.ready[domain]
+        if domain in self.retry:
+            after,reason=self.retry[domain]
+            if now<after:
+                self.pending.add(domain)
+                raise DeploymentDNSPending(reason)
+        if self.auto and self.readback.pop(domain,0)<=now:
+            dns_api_plan(self.zone,records,self.token,write=False,legacy_ids=self.legacy)
+        negative=0
+        try:
+            addresses,ttl,negative,reason=self.probe(domain,matches,expected)
+        except (OSError,ValueError,TypeError,KeyError,Stop) as exc:
+            if isinstance(exc,PrerequisitePending):
+                self.blocked[domain]=str(exc)
+                raise Stop(str(exc)) from None
+            addresses,ttl,reason=set(),0,"权威查询或网络异常："+str(exc)
+        now=self.clock()
+        if addresses:
+            self.retry.pop(domain,None)
+            self.limits.pop(domain,None)
+            self.wait_started.pop(domain,None)
+            self.initial_negative.pop(domain,None)
+            self.ready[domain]=(now+max(0,min(300,ttl)),frozenset(addresses))
+            if PROGRESS is not None:
+                verified_cnt=len(self.ready)
+                total_dns=len(self.records)
+                if verified_cnt>=total_dns:
+                    PROGRESS.set("dns_verify","done")
+                else:
+                    PROGRESS.set("dns_verify","running",percent=int(round(verified_cnt*100/total_dns)),
+                                 detail=f"{verified_cnt}/{total_dns}")
+            return addresses
+        started_w=self.wait_started.setdefault(domain,now)
+        limit=self.limits.setdefault(domain,min(self.deadline,now+300))
+        if negative:
+            limit=self.limits[domain]=min(self.deadline,max(limit,now+negative+60))
+            self.initial_negative.setdefault(domain,negative)
+        if now>=limit:
+            if PROGRESS is not None:
+                PROGRESS.set("dns_verify","failed",detail=f"{domain} 等待超时")
+                PROGRESS.render(wait={"budget_pct":100,"timed_out":True,"domain":domain,
+                                      "task":"DNS 等待超时，尚未通过验证","elapsed":now-started_w,"remaining":0},
+                                running_note=False)
+            raise Stop(f"{domain} 已达到 DNS 等待上限。{reason} 核对后从菜单 01 续接。")
+        after=min(limit,now+max(30,min(60,negative//6)))
+        message=f"{domain} {reason} 剩余 {int(limit-now)} 秒，下次约 {int(after-now)} 秒后复查。"
+        self.retry[domain]=(after,message)
+        self.pending.add(domain)
+        elapsed_w=now-started_w
+        budget_total=max(1.0,limit-started_w)
+        budget_pct=min(99,int(round(elapsed_w*100/budget_total)))
+        wait_payload={"budget_pct":budget_pct,"domain":domain,
+                      "task":"等待公共递归否定缓存过期（SOA TTL）" if negative else "等待权威与公共 DNS 传播",
+                      "elapsed":elapsed_w,"remaining":max(0,limit-now),"next_check":max(0,after-now)}
+        if negative and self.initial_negative.get(domain,0)>0:
+            init_neg=self.initial_negative[domain]
+            neg_pct=max(0,min(99,int(round((init_neg-min(init_neg,negative))*100/init_neg))))
+            wait_payload["neg_pct"]=neg_pct
+        if PROGRESS is not None:
+            PROGRESS.set("dns_verify","waiting",percent=len(self.ready)*100/len(self.records),detail=domain)
+            PROGRESS.render(wait=wait_payload)
+        else:
+            print("[DNS 等待]",message,flush=True)
+        raise DeploymentDNSPending(message)
+
+    def probe(self,domain,matches,expected):
+        now=self.clock()
+        if self.servers is None or now>=self.ns_until:
+            self.servers=authority_servers(self.zone)
+            self.ns_until=self.clock()+300
+        authority=[authoritative_dns(ips,domain) for ips in self.servers.values()]
+        for values,_,cname in authority:
+            if (expected is not None and cname) or (values and not matches(values) and
+                    (expected is None or not values.issubset(expected))):
+                raise PrerequisitePending(f"{domain} 权威记录与计划冲突，须核对地址、CNAME 或代理状态。")
+        settled=all(matches(values) for values,_,_ in authority)
+        local=dns_addresses(domain)
+        positive=[]
+        negatives=[]
+        details=[]
+        for label,resolver in zip(("Cloudflare","Google"),PUBLIC_DNS_RESOLVERS):
+            try:
+                values,ttl,missing,nxdomain=public_dns_snapshot(resolver,domain)
+            except (OSError,ValueError,TypeError,KeyError,Stop):
+                details.append(label+" 查询失败")
+                continue
+            if not nxdomain and matches(values):
+                positive.append((values,ttl))
+                details.append(label+" 匹配")
+            else:
+                needed={ipaddress.ip_address(ip).version for ip in (expected or set())}
+                seconds=max((ttl for family,ttl in missing.items() if nxdomain or not needed or family in needed),default=0)
+                if seconds:
+                    negatives.append(seconds)
+                details.append(f"{label} "+("NXDOMAIN" if nxdomain else "地址未匹配")+
+                               (f"（SOA 否定 TTL {seconds} 秒）" if seconds else ""))
+        if settled and len(positive)==len(PUBLIC_DNS_RESOLVERS):
+            print(domain,"权威与两家公共 DNS 匹配，"+("本机匹配。" if matches(local) else "本机暂未匹配。"),flush=True)
+            return set.union(*(values for values,_ in positive)),min(
+                [ttl for _,ttl,_ in authority]+[ttl for _,ttl in positive]),0,""
+        reason=("权威记录正确" if settled else "权威记录尚未全部就绪")+"；"+"；".join(details)
+        reason+="；本机 "+("匹配。" if matches(local) else "未匹配。")
+        return set(),0,max(negatives,default=0) if settled else 0,reason
+
+    def next_round(self):
+        if not self.pending:
+            return False
+        now=self.clock()
+        target_name=min(self.pending,key=lambda name: self.retry[name][0])
+        after=self.retry[target_name][0]
+        self.pending.clear()
+        if after>now:
+            if ansi_enabled() and self.sleep is time.sleep:
+                while (rem:=after-self.clock())>0:
+                    lim=self.limits.get(target_name,self.deadline)
+                    st_w=self.wait_started.get(target_name,now)
+                    el=self.clock()-st_w
+                    bpct=min(99,int(round(el*100/max(1.0,lim-st_w))))
+                    line=(f"\r{c_text('[等待中]','yellow')} DNS {target_name} · 等待预算 {progress_bar(bpct,14,'yellow')} · "
+                          f"已等待 {fmt_duration(el)} · 剩余预算 {fmt_duration(max(0,lim-self.clock()))} · "
+                          f"下次复查 {max(1,int(round(rem)))}秒  ")
+                    print(line,end="",flush=True)
+                    self.sleep(min(1.0,rem))
+                print("",flush=True)
+            else:
+                self.sleep(after-now)
+        return True
+
+
+def prepare_smart_dns(state,token):
+    if state["wizard"]["auto_dns"] or state["wizard"].get("native_dns01"):
+        token=token or cloudflare_token(state["zone"])
+    session=SmartDNS(state,token)
+    session.prepare(state)
+    return session
+
+
+def ensure_dns_tools():
+    if not shutil.which("dig"):
+        print("正在通过系统软件源安装权威 DNS 查询工具。",flush=True)
+        operation(["apt-get","update"],live=True,timeout=300)
+        operation(["apt-get","install","-y","--no-install-recommends","bind9-dnsutils"],live=True,timeout=240)
+
+
+def smart_reserved_ports(options):
+    task=options["wizard"]
+    planned=[entry["port"] for entry in options.get("ingress",{}).values()]
+    for key in ("admin","store_admin","aggregate"):
+        info=task.get(key)
+        if info and info.get("port"):
+            planned.append(info["port"])
+    if task.get("substore"):
+        planned.append(task["substore"])
+    if task.get("aggregate"):
+        planned.append(task["aggregate"]["bridge_port"])
+    return planned
+
+
+def check_smart_ports(options):
+    task=options["wizard"]
+    occupied=used_ports()
+    reserved=smart_reserved_ports(options)
+    layout=task.get("ports")
+    if layout is None:
+        taken=occupied | set(reserved)
+        listeners=[p for p in range(2095,2196) if p not in taken][:2]
+        if len(listeners)!=2:
+            raise Stop("默认管理及订阅端口范围内不足两个空闲端口。")
+        free=iter(p for p in range(24401,24591) if p not in taken)
+        direct={key:[next(free,None) for _ in range(count)] for key,count in task["modes"]}
+        if any(None in slots for slots in direct.values()):
+            raise Stop("可用直连端口不足，请减少所选节点数量或使用高级自定义。")
+        layout={"listeners":listeners,"direct":direct}
+    all_ports=[*reserved,*layout["listeners"],*(p for slots in layout["direct"].values() for p in slots)]
+    if len(all_ports)!=len(set(all_ports)) or occupied.intersection(all_ports):
+        raise Stop("部署计划的端口重复或已被占用。保留原计划，请先解决冲突。")
+    return layout
+
+
+def smart_plan():
+    supplied=ask("请输入主域名（无域名直接回车）")
+    ip_mode=not supplied
+    zone=host(supplied) if supplied else ""
+    if zone:
+        protect_domain(zone)
+    auto_dns=bool(zone and ask("1 Cloudflare 自动 DNS；2 手工 DNS",1)=="1")
+    label=ask("地区标识（例如 us）" if auto_dns else "服务器标识（例如 eu01）",
+              "ip-"+secrets.token_hex(4) if ip_mode else None)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,24}",label):
+        raise Stop("服务器标识格式不正确。")
+    network=plan_addresses(zone)
+    address=network["address"]
+    v6_only=":" in address
+    ip_light=ip_mode and menu_choice("无域名证书：1 尝试可信公网 IP HTTPS；2 暂按轻量部署",(1,2),1)=="2"
+    tier,modes=smart_protocol_selection(ip_mode,ip_light)
+    email=ask("Let's Encrypt 邮箱") if not ip_light else ""
+    if not ip_light and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",email):
+        raise Stop("请输入有效邮箱。")
+    token=""
+    identity=""
+    confirmed_legacy=False
+    dns_mode=ask("DNS 部署方式：1 自动识别或新分配；2 已另行清理，从零部署",1) if auto_dns else "1"
+    if dns_mode not in ("1","2"):
+        raise Stop("DNS 部署方式无效。")
+    clean=dns_mode=="2"
+    while auto_dns:
+        token=cloudflare_token(zone)
+        try:
+            identity=server_identity(zone)
+            label,confirmed_legacy=region_label(label,zone,token,**network,identity=identity,clean=clean)
+            CF_SESSION_TOKENS[zone]=token
+            break
+        except Stop as exc:
+            if isinstance(exc,CloudflareAuthorization):
+                CF_SESSION_TOKENS.pop(zone,None)
+            print(exc)
+            if not confirm("保留参数，重试 Cloudflare 记录检查"):
+                raise
+    domain=address if ip_mode else f"{label}.{zone}"
+    sub=address if ip_mode else f"sub-{label}.{zone}"
+    target=choose_reality_target({"domain":domain,**network},allow_pending=True) if wants_reality(modes) else ""
+    task={"modes":modes,
+          "roles":[],"smart":True,"tier":tier,"reality_target":target,"email":email,"auto_dns":auto_dns}
+    result={"domain":domain,"subscription_domain":sub,"zone":zone,**network,"label":label,"ingress":{},"wizard":task}
+    if ip_light:
+        result["ip_light"]=True
+    if identity:
+        result["server_identity"]=identity
+    for name in (domain,sub):
+        protect_domain(name)
+    if zone:
+        choice=ask("可选入口（每个入口各新增一个 VLESS WS）：0 仅直连；1 加 CDN；2 加 Named Tunnel；3 两者都加",0)
+        task["roles"]={"0":[],"1":["cdn"],"2":["tunnel"],"3":["cdn","tunnel"]}.get(choice)
+        if task["roles"] is None:
+            raise Stop("可选入口编号无效。")
+        if v6_only and "cdn" in task["roles"]:
+            raise Stop("当前 CDN 严格回源需要 IPv4。仅 IPv6 可选直连或已有 Named Tunnel。")
+        for role in task["roles"]:
+            result["ingress"][role]=entry_options(result,role)
+        if task["roles"] and not token:
+            print("所选 CDN/Tunnel 的 DNS-01 需要限区域 Token，即使主记录由你手工维护。")
+            token=cloudflare_token(zone)
+            cf_route(zone,token)
+        if "cdn" in task["roles"]:
+            task["cdn_rule_write"]=auto_dns
+            print("CDN 会校验 Full (strict) 和 WebSocket。自动 DNS 模式的总体确认也授权按需新增仅匹配该 CDN 主机名的严格规则。")
+            print("核对需要 Zone Settings Read、Config Settings Read，新增规则需要此区域的 Config Settings Write。")
+    if any(NAMES[code][1] in ("vless","trojan") for code,_ in modes) or task["roles"]:
+        task["xray_subscription"]=ask("同时生成独立的 v2rayNG/v2rayN 兼容订阅？1 启用；0 不启用",1)=="1"
+    taken=used_ports() | {entry["port"] for entry in result["ingress"].values()}
+    admin_host=f"admin-{label}.{zone}" if zone else address
+    task["admin"]=admin_choice(admin_host,taken)
+    if v6_only and task["admin"] and task["admin"].get("kind")!="native":
+        raise Stop("仅 IPv6 请选官方原生 HTTPS 后台或 SSH。")
+    store_choice=ask("Sub-Store：0 暂不安装；1 只管理服务；2 自动发布本机正式 HTTPS 聚合",0)
+    if store_choice not in ("0","1","2"):
+        raise Stop("Sub-Store 选项无效。")
+    if store_choice!="0":
+        p=next((p for p in range(3301,3351) if p not in taken),None)
+        if p is None:
+            raise Stop("Sub-Store 没有可用的默认回环端口。")
+        task["substore"]=p
+        print("总体确认包含安装官方 Sub-Store 和必要的固定版 Node.js。")
+        if task["admin"] and task["admin"].get("port"):
+            taken.add(task["admin"]["port"])
+        if plan:=store_admin_choice(taken|{p},pure_ipv6=v6_only):
+            task["store_admin"]=plan
+            identity=store_admin_host(result)
+            print(f"Sub-Store HTTPS 计划 {url_host(identity)}:{plan['port']} · 来源 {plan['network'] or '按所选地址族，以独立密码验证'}")
+            if zone and not auto_dns:
+                targets=(address,) if plan["network"] else selected_addresses(result)
+                print(f"请为 {identity} 手工准备灰云 DNS 记录：{'、'.join(targets)}。")
+        if store_choice=="2":
+            reserved=used_ports() | set(smart_reserved_ports(result))
+            free=[n for n in (24496,24498,24497,*range(24499,24591)) if n not in reserved]
+            if len(free)<2:
+                raise Stop("缺少独立聚合端口和专用回环桥接端口。")
+            publication,bridge=free[:2]
+            aggregate_host=f"merge-{label}.{zone}" if zone else address
+            task["aggregate"]={"host":aggregate_host,"port":publication,"bridge_port":bridge,
+                               "collection":"viazen-"+label,**network,"email":email}
+            print(f"正式聚合 HTTPS 计划 {aggregate_host}:{publication} · 仅使用本机原生订阅。")
+            print("选择正式聚合也授权按需安装发行版 Nginx 和二维码编码器。")
+            if zone and not auto_dns:
+                print("请为",aggregate_host,"手工准备灰云记录", "、".join(selected_addresses(result)))
+            print("\n多 VPS 联合聚合配置")
+            print("0. 独立部署（仅本机聚合）")
+            print("1. 创建联合聚合组")
+            print("2. 加入已有联合聚合组")
+            fed_choice=ask("请选择",0)
+            if fed_choice not in ("0","1","2"):
+                raise Stop("多 VPS 联合聚合选项无效。")
+            if fed_choice=="1":
+                gname=ask("联合聚合组名称","viazen-mesh").strip()[:48] or "viazen-mesh"
+                task["federation"]={"mode":"create","group_name":gname}
+                print(f"联合聚合计划：创建无永久主节点的联合聚合组 {gname}（自动维护稳定集合 viazen-all）。")
+            elif fed_choice=="2":
+                inv_token=getpass.getpass("粘贴已有成员生成的一次性邀请令牌（不回显）：").strip()
+                inv_info=fed_parse_invite(inv_token)
+                BASE.mkdir(mode=0o700,exist_ok=True)
+                atomic(FED_INVITE_PENDING,inv_token,0o600)
+                task["federation"]={"mode":"join","group_id":inv_info["group_id"],"endpoint":inv_info["endpoint"]}
+                print(f"联合聚合计划：通过一次性授权加入已有联合组（{inv_info['endpoint']}），登记后将自动同步全部成员。")
+    if auto_dns:
+        check_cloudflare_token(zone,token,cdn="cdn" in task["roles"])
+        if confirmed_legacy:
+            task["dns_legacy_ids"]=dns_api_plan(zone,smart_dns_records(result),token,write=False,
+                                                 allow_missing=True,confirm_legacy=True)
+    if "cdn" in task["roles"]:
+        try:
+            check_planned_cdn(result,token)
+        except Stop as exc:
+            print("[条件不足] CDN 保留待续接。",exc)
+            print("确认后尝试安全补齐缺少的专用严格规则。若权限或区域条件仍不足，其他项目照常部署。")
+        else:
+            print("[已通过只读预检] CDN 的 Full (strict) 和 WebSocket。")
+    task["native_dns01"]=bool(token and zone)
+    print("目标系统",os_info().get("PRETTY_NAME",platform.system()).strip('"'),platform.machine())
+    print(f"官方 S-UI {SUI_VERSION} · 内置 sing-box {CORE_VERSION}")
+    print("智能部署计划",label)
+    print("部署地址", "、".join(selected_addresses(result)))
+    print("节点直连",domain,"· 原生远程订阅",sub)
+    print("所选协议",len({NAMES[key][1] for key,_ in modes}),"种 · 直连组合",len(modes),"类 · 计划直连",
+          sum(count for _,count in modes),"个 · 可选边缘节点",len(task["roles"]),"个")
+    task["ports"]=check_smart_ports(result)
+    panel_port,sub_port=task["ports"]["listeners"]
+    print(f"面板 TCP {panel_port}，原生 HTTPS 订阅 TCP {sub_port}。")
+    for code,slots in task["ports"]["direct"].items():
+        transport=NAMES[code][2]
+        print_protocol(code,detail=f" {'TCP/UDP' if transport=='both' else transport.upper()} 端口 {','.join(map(str,slots))}")
+    for role,entry in result["ingress"].items():
+        print(ENTRY_NAMES[role],entry["host"],"TCP",entry["port"])
+        print_protocol("ws",role=role)
+    if task.get("xray_subscription"):
+        print("另生成原生 v2rayNG/v2rayN 兼容 HTTPS 订阅。")
+    print("证书","轻量阶段暂不申请" if ip_light else "Cloudflare DNS-01" if task["native_dns01"] else "Let's Encrypt HTTP-01")
+    if ip_mode and not ip_light:
+        print("公网 IP 使用短期证书。")
+    if task.get("substore") and not task.get("aggregate"):
+        print("选择了 Sub-Store 服务。正式聚合下载需另选集合及发布入口，安装服务后仍待交付。")
+    configure_node_names(result,modes,task["roles"])
+    for code,count in modes:
+        print("客户端名称", "、".join(node_tags(result,code,number)[0] for number in range(1,count+1)))
+    if zone and not auto_dns:
+        print("手动 DNS 请核对该编号在其他 VPS 上尚未使用。")
+    print("计划启用 BBR + fq 和 SSH Fail2ban；默认拒绝策略需第二个 SSH 会话确认。")
+    if not confirm("执行以上轻量部署计划" if ip_light else "同意 Let's Encrypt 服务条款并执行以上部署计划"):
+        raise Stop("已取消智能部署。")
+    atomic(WIZARD_PLAN,json.dumps(result))
+    return result,token
+
+
+def wants_reality(modes):
+    return any(code in ("reality","reality-grpc") for code,_ in modes)
+
+
+def deploy_selected(modes,panel,*,upgrade_ip=False,dns_token="",automatic=True):
+    saved=False
+    def backup_once():
+        nonlocal saved
+        if not saved:
+            official_backup()
+            saved=True
+
+    initial=current()
+    total_nodes=sum(count for _,count in modes)
+    order=sorted(modes,key=lambda pair: pair[0] not in IP_LIGHT) if (
+        initial.get("wizard",{}).get("smart") and not initial.get("zone") and not initial.get("public")
+    ) else modes
+    for code,count in order:
+        state=current()
+        if not any(missing_plan(state,[(code,count)])):
+            continue
+        task=state.get("wizard",{})
+        if task.get("smart") and wants_reality([(code,count)]) and not task.get("reality_target"):
+            print("[待处理]",NAMES[code][0],"需要获授权且通过检查的 Reality 目标。")
+            continue
+        if task.get("smart") and state.get("ip_light") and not upgrade_ip and code not in IP_LIGHT:
+            print("[待处理]",NAMES[code][0],"需要可信 IP 证书。")
+            continue
+        try:
+            batch([(code,count)],panel=panel,show=False,upgrade_ip=upgrade_ip,automatic=automatic,dns_token=dns_token,backup=backup_once)
+            after_n=current()
+            done_n=total_nodes-len(list(missing_plan(after_n,modes)))
+            if PROGRESS is not None:
+                PROGRESS.set_nodes(done_n,total_nodes)
+            print_step_progress("直连节点部署",done_n,total_nodes,NAMES[code][0],done=done_n>=total_nodes)
+        except (Stop,OSError,ValueError) as exc:
+            print("[待处理]",NAMES[code][0],str(exc) if isinstance(exc,Stop) else "本机服务或连接失败。")
+            if isinstance(exc,PrerequisitePending) or current().get("staged"):
+                break
+    state=current()
+    if upgrade_ip and not state.get("public") and not state.get("staged") and not any(missing_plan(state,modes)):
+        batch(modes,panel=panel,show=False,upgrade_ip=True,automatic=automatic,dns_token=dns_token,backup=backup_once)
+
+
+def wizard():
+    global PROGRESS
+    try:
+        deploy_wizard()
+    finally:
+        PROGRESS=None
+
+
+def deploy_wizard():
+    global PROGRESS
+    dns_token=""
+    session=None
+    if STATE.exists():
+        state=current()
+        verify_ipv6_plan(state)
+        if not state.get("wizard"):
+            raise Stop("现有环境用维护菜单新增。向导仅初装或续接已开始的向导。")
+        if state.get("server_identity") and state["server_identity"]!=server_identity(state["zone"]):
+            raise Stop("服务器身份已变化。保留现有服务，请核对原部署计划后再续接。")
+        task=state["wizard"]
+        if task.get("smart"):
+            PROGRESS=DeployProgress(state)
+            if active("s-ui.service") and active("viazen-guard.service"):
+                PROGRESS.set("base_install","done",detail="沿用已核验的基础服务")
+        print("[检查已有部署] 保留已建立节点、认证及订阅。")
+        if active("s-ui.service"):
+            print("[已完成] S-UI 已安装且正在运行，跳过重复安装。")
+        if state.get("certificate_source"):
+            print("[已登记] 已有证书；需要时先校验证书，再决定是否续接。")
+        if task.get("smart") and not state.get("staged") and (pending:=list(missing_plan(state,task["modes"]))):
+            print("待完成节点","、".join(pending))
+            change=ask("回车继续；输入待取消的单个协议代号", "")
+            if change:
+                count=dict(task["modes"]).get(change)
+                if not count or len(list(missing_plan(state,[(change,count)])))!=count or len(task["modes"])==1:
+                    raise Stop("只可取消尚未开始的协议。至少保留一个已选协议。")
+                if confirm("从本次计划取消 "+NAMES[change][0]):
+                    state["cancelled_protocols"]=[*state.get("cancelled_protocols",[]),[change,count]]
+                    task["modes"]=[pair for pair in task["modes"] if pair[0]!=change]
+                    save(state)
+            if wants_reality(task["modes"]) and any(missing_plan(state,[(k,n) for k,n in task["modes"] if wants_reality([(k,n)])])):
+                task["reality_target"]=choose_reality_target(state,task.get("reality_target"),allow_pending=True)
+                save(state)
+    elif WIZARD_PLAN.exists() or ask("1 智能一键部署；2 完整或高级自定义",1)=="1":
+        platform_check()
+        require_fresh_install()
+        firewall_conflict()
+        if WIZARD_PLAN.exists():
+            state=json.loads(WIZARD_PLAN.read_text())
+            print("[续接中] 使用原安装计划与服务器标识，只处理未完成步骤。")
+        else:
+            state,dns_token=smart_plan()
+        verify_ipv6_plan(state)
+        task=state["wizard"]
+        task["ports"]=check_smart_ports(state)
+        PROGRESS=DeployProgress(state)
+        PROGRESS.render()
+        if state["zone"]:
+            if state.get("server_identity") and state["server_identity"]!=server_identity(state["zone"]):
+                raise Stop("服务器身份已变化，未执行保存的 DNS 计划。")
+            session=prepare_smart_dns(state,dns_token)
+        state=install(state)
+        PROGRESS.set("base_install","done")
+        WIZARD_PLAN.unlink(missing_ok=True)
+    else:
+        mem,disk=platform_check()
+        firewall_conflict()
+        require_fresh_install()
+        print(f"环境通过预检，内存 {mem} MiB，可用磁盘 {disk} MiB。")
+        selection=ask("1 灰云直连；2 加 CDN；3 加 Named Tunnel；4 两者都加（每个可选节点入口各新增一个 VLESS WS）；5 无域名公网 IP 完整模式；6 独立橙云订阅；7 无域名轻量（无需证书）",1)
+        roles={"1":[],"2":["cdn"],"3":["tunnel"],"4":["cdn","tunnel"],"5":[],"6":[],"7":[]}.get(selection)
+        if roles is None:
+            raise Stop("未知入口组合。")
+        ip_mode=selection in ("5","7")
+        modes=edit_modes([("reality",1),("ss2022",1)],True,allowed=("reality","ss2022")) if selection=="7" else mode_selection(ip_mode)
+        zone="" if ip_mode else host(ask("授权使用的主域名或 DNS 区域"))
+        if zone: protect_domain(zone)
+        label=ask("服务器标识（英文小写、数字和短横线）")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,24}",label):
+            raise Stop("服务器标识格式不正确。")
+        address=valid_ip(ask("公网 IPv4",public_ipv4() or None))
+        domain=address if ip_mode else host(ask("灰云节点子域名",f"{label}.{zone}"))
+        sub=address if ip_mode else host(ask("独立 HTTPS 订阅子域名",f"sub-{label}.{zone}"))
+        for name in (domain,sub):
+            protect_domain(name)
+            if zone and not name.endswith("."+zone):
+                raise Stop("请使用该 DNS 区域内的子域名。")
+        state={"domain":domain,"subscription_domain":sub,"zone":zone,"address":address,"label":label,
+               "ingress":{},"wizard":{"modes":modes,"roles":roles}}
+        if selection=="7":
+            state["ip_light"]=True
+        if selection=="6" or (not ip_mode and confirm("原生订阅独立使用橙云（默认灰云）")):
+            if sub==domain:
+                raise Stop("直连节点和橙云订阅须使用不同域名。")
+            state["subscription_front"]="cdn"
+        for role in roles:
+            state["ingress"][role]=entry_options(state,role)
+        configure_node_names(state,modes,roles)
+        if not ip_mode:
+            dns_roles=["direct","subscription",*roles]
+            if "cdn" in roles:
+                try:
+                    dns_token=cloudflare_token(zone)
+                    check_planned_cdn(state,dns_token)
+                    CF_SESSION_TOKENS[zone]=dns_token
+                except Stop as exc:
+                    dns_token=""
+                    dns_roles.remove("cdn")
+                    print("[条件不足]",exc,"直连可继续，补齐条件后请用 06 续接 CDN。")
+            dns_token=dns_workflow(state,dns_roles) or dns_token
+        state=install(state)
+    if state["phase"]=="安装准备":
+        raise Stop("初装准备阶段中断。请先核对服务和现场备份。")
+    task=state["wizard"]
+    if task.get("smart") and state.get("zone"):
+        smart_domain_deployment(state,session or prepare_smart_dns(state,dns_token))
+        return
+    upgrade_ip=task.get("upgrade_ip",False)
+    light_modes=[pair for pair in task["modes"] if pair[0] in IP_LIGHT]
+    if state.get("ip_light") and state.get("plan") and not upgrade_ip and not state.get("staged") and not any(missing_plan(state,light_modes)):
+        if not confirm("从轻量模式升级到可信 IP HTTPS，保留现有节点"):
+            overview(state)
+            return
+        if not any(key not in IP_LIGHT for key,_ in task["modes"]):
+            task["modes"]=mode_selection(True)
+        task["upgrade_ip"]=upgrade_ip=True
+        save(state)
+    if not state.get("public"):
+        for name in sorted({state["domain"],sub_host(state)}):
+            if ip_identity(name) or (name==sub_host(state) and state.get("subscription_front")=="cdn"):
+                continue
+            verify_direct_dns(name,selected_addresses(state),wait=True)
+    need_direct=not state.get("public") or any(missing_plan(state,task["modes"]))
+    missing_edges=any(not any(item["role"]==role for item in state.get("access",{}).values()) for role in task["roles"])
+    panel=Panel(state,use_initial=True) if need_direct or missing_edges and not task.get("smart") else None
+    if need_direct:
+        if task.get("smart") and not state.get("certificate_source") and not dns_token:
+            if task.get("auto_dns"):
+                dns_token=apply_dns_retry(state["zone"],dns_plan(state,["direct","subscription"]),
+                                          legacy_ids=task.get("dns_legacy_ids"))
+            elif task.get("native_dns01"):
+                dns_token=cloudflare_token(state["zone"])
+        deploy_selected(task["modes"],panel,upgrade_ip=upgrade_ip,dns_token=dns_token,automatic=task.get("smart",False))
+    if not current().get("public"):
+        state=current()
+        overview(state)
+        if state.get("ip_light") and not state.get("staged") and not any(missing_plan(state,task["modes"])):
+            print("所选轻量节点已登记。菜单 01 可选升级到可信 HTTPS。")
+            show_links(state)
+        else:
+            print("向导保留未完成步骤，请从菜单 01 续接。")
+        return
+    if task.get("smart"):
+        smart_followup(panel,dns_token)
+        return
+    unfinished_roles=[]
+    for role in task["roles"]:
+        if any(item["role"]==role for item in current().get("access",{}).values()):
+            continue
+        try:
+            batch(role=role,panel=panel,show=False,dns_token=dns_token)
+        except (Stop,OSError,ValueError) as exc:
+            unfinished_roles.append(role)
+            print(ENTRY_NAMES[role],"未就绪：",str(exc) if isinstance(exc,Stop) else "连接或配置检查失败。")
+            print("直连订阅保持可用。排除问题后可从菜单 01 继续。")
+    state=current()
+    missing=list(missing_plan(state,task["modes"]))
+    total=sum(count for _,count in task["modes"])
+    print("本机已登记节点",total-len(missing),"/",total)
+    if missing:
+        print("待完成节点","、".join(missing))
+    if state.get("public") and not state.get("staged") and not missing and not unfinished_roles:
+        state.pop("wizard",None)
+        save(state)
+    overview(state,ssh_instructions=not task.get("smart"))
+    show_links(state)
+
+
+def smart_domain_deployment(state,session):
+    global SMART_DNS
+    ensure_dns_tools()
+    SMART_DNS=session
+    PROGRESS.render()
+    attempted=set()
+    try:
+        while True:
+            state=current()
+            needed=not state.get("public") or any(missing_plan(state,state["wizard"]["modes"]))
+            if needed and not state.get("staged") and "direct" not in attempted:
+                try:
+                    PROGRESS.set("direct_nodes","running")
+                    for name in dict.fromkeys((sub_host(state),state["domain"])):
+                        if not session.records[name][0]["proxied"]:
+                            verify_direct_dns(name,selected_addresses(state))
+                    deploy_selected(state["wizard"]["modes"],Panel(state,use_initial=True),
+                                    dns_token=session.token,automatic=True)
+                    if not session.pending:
+                        attempted.add("direct")
+                except DeploymentDNSPending:
+                    pass
+                except (Stop,OSError,ValueError) as exc:
+                    attempted.add("direct")
+                    PROGRESS.set("direct_nodes","pending",detail=str(exc) if isinstance(exc,Stop) else "本机服务异常")
+                    print("[待续接] 直连节点",exc)
+            smart_followup(None,session.token,session=session,attempted=attempted)
+            if not session.next_round():
+                return
+    finally:
+        SMART_DNS=None
+
+
+def smart_trial_health(state,ssh_ports=()):
+    if not active("s-ui.service") or not active("viazen-guard.service"):
+        raise Stop("S-UI 或基础防护未正常运行。")
+    live=listeners()
+    required={("tcp",p) for p in ssh_ports}
+    if state.get("public"):
+        required.add(("tcp",state["sub_port"]))
+    for node in state.get("access",{}).values():
+        required.update((kind,node["port"]) for kind in ("tcp","udp")
+                        if node["transport"] in (kind,"both"))
+    if required-live.keys():
+        raise Stop("已选节点、订阅或 SSH 的必要监听未齐全。")
+    tasks=state.get("wizard",{})
+    names=[state["client_name"]] if state.get("public") else []
+    if state.get("public") and (state.get("xray_verified") or tasks.get("xray_subscription")):
+        if not state.get("xray_verified") or not state.get("xray_client"):
+            raise Stop("兼容订阅还需同步，请在菜单 03 → 7 检查。")
+        names.append(state["xray_client"])
+    for name in names:
+        nodes,_=check_uri_body(subscription(state,name))
+        if not nodes:
+            raise Stop("官方订阅未返回可核验节点。")
+        if ipv6_enabled(state):
+            check_uri_body(subscription(state,name,connect_address=state.get("address6") or state["address"]))
+    if plan:=tasks.get("aggregate"):
+        publication=published_aggregate(plan)
+        if not publication:
+            raise Stop("正式聚合服务未就绪。")
+        check_direct_subscription(aggregate_url(publication,plan["collection"],"uri"),selected_addresses(plan))
+    elif SUBSTATE.is_file():
+        publication=json.loads(SUBSTATE.read_text()).get("publication",{})
+        names=[name for name,item in publication.get("collections",{}).items() if item.get("enabled")]
+        if names and not active("viazen-aggregate.service"):
+            raise Stop("已有正式聚合服务未运行。")
+        if names:
+            target=aggregate_url(publication,names[0],"uri")
+            if publication.get("origin_nets"):
+                check_public_subscription(target,dns_addresses(publication["domain"]))
+            else:
+                addresses=tuple(publication.get("origin_addresses") or (publication.get("origin_address") or state["address"],))
+                check_direct_subscription(target,addresses)
+
+
+def smart_followup(panel,dns_token,*,session=None,attempted=None):
+    state=current()
+    task=state["wizard"]
+    missing=list(missing_plan(state,task["modes"]))
+    if state.get("staged") or (session is None and missing and
+            not any(item["role"]=="direct" for item in state.get("access",{}).values())):
+        overview(state,ssh_instructions=False)
+        if missing:
+            print("待完成直连节点","、".join(missing))
+        print("基础部署待续接，已开放的原生订阅保留。选定增强功能随后执行。")
+        return
+    finished=task.get("finished",[])
+    if attempted is None:
+        attempted=set()
+    # Each checkpoint is saved only after its service or rules have been checked.
+    def step(key,action,verified):
+        if session is not None and key in attempted:
+            return
+        fail_reason=""
+        try:
+            already_ready=bool(verified())
+            if key in finished and already_ready:
+                attempted.add(key)
+                if PROGRESS is not None:
+                    PROGRESS.set(key,"done")
+                print("[已完成]",key,"· 保留现有配置")
+                return
+            if key in finished:
+                finished.remove(key)
+            if PROGRESS is not None:
+                PROGRESS.set(key,"running")
+            if not already_ready:
+                print("[执行中]",key)
+                action()
+            if not verified():
+                raise Stop("尚未确认生效。")
+        except DeploymentDNSPending:
+            if key in finished:
+                finished.remove(key)
+            if PROGRESS is not None:
+                PROGRESS.set(key,"waiting")
+        except (Stop,OSError,ValueError,KeyError) as exc:
+            attempted.add(key)
+            if key in finished:
+                finished.remove(key)
+            fail_reason=str(exc) if isinstance(exc,Stop) else "检查外部条件与服务状态。"
+            if PROGRESS is not None:
+                short_reason=("权限不足" if isinstance(exc,CloudflareAuthorization) or "403" in fail_reason
+                              else "条件待处理" if isinstance(exc,PrerequisitePending) else "待续接")
+                PROGRESS.set(key,"pending",detail=short_reason)
+            print("[待续接]",key,fail_reason)
+            if key=="admin":
+                print("所选 HTTPS 后台仍待从菜单 01 续接。菜单 04 的 SSH 隧道仅供应急。")
+            if key=="store-admin":
+                print("Sub-Store HTTPS 后台尚未就绪，可从菜单 05 → 6 查看 SSH 备用方式。")
+        else:
+            attempted.add(key)
+            finished.append(key)
+            if PROGRESS is not None:
+                PROGRESS.set(key,"done")
+            print("[已完成]",key)
+        updated=current()
+        if "wizard" in updated:
+            updated["wizard"]["finished"]=finished
+            reasons=dict(updated["wizard"].get("reasons") or {})
+            if fail_reason:
+                reasons[key]=fail_reason[:240]
+            else:
+                reasons.pop(key,None)
+            updated["wizard"]["reasons"]=reasons
+            save(updated)
+
+    def dns_for(role):
+        nonlocal dns_token
+        if session is not None:
+            for record in dns_plan(current(),[role]):
+                if record["name"] in session.blocked:
+                    raise Stop(session.blocked[record["name"]])
+            return
+        if task["auto_dns"]:
+            dns_token=apply_dns_retry(state["zone"],dns_plan(current(),[role]),dns_token,
+                                      legacy_ids=task.get("dns_legacy_ids"))
+        elif role in ("cdn","tunnel"):
+            dns_token=dns_token or cloudflare_token(state["zone"])
+
+    def add_edge(role):
+        nonlocal dns_token
+        dns_for(role)
+        if role=="cdn":
+            edge_token=dns_token or cloudflare_token(state["zone"])
+            try:
+                check_planned_cdn(current(),edge_token)
+            except CloudflareAuthorization:
+                dns_token=""
+                CF_SESSION_TOKENS.pop(state["zone"],None)
+                raise
+        batch(role=role,panel=panel,show=False,automatic=True,dns_token=dns_token)
+        if not current().get("xray_verified"):
+            attempted.discard("xray")
+
+    def add_admin():
+        if state["zone"]:
+            dns_for("panel")
+        if task["admin"].get("kind")=="native":
+            native_dashboard(current(),task["admin"],dns_token=dns_token,automatic=True)
+        else:
+            remote_panel(current(),plan=task["admin"],dns_token=dns_token)
+
+    def add_xray():
+        xstate=current()
+        count,_=xray_subscription(xstate,panel or Panel(xstate,use_initial=True))
+        print(f"独立 v2rayNG/v2rayN 订阅已核对 {count} 个入站，客户端导入待验证。")
+
+    expected={"bbr","fail2ban","firewall",*task["roles"]}
+    wants_xray=task.get("xray_subscription")
+    direct_xray=wants_xray and any(NAMES[code][1] in ("vless","trojan") and
+        len(list(missing_plan(state,[(code,count)])))<count for code,count in task["modes"])
+    if wants_xray:
+        expected.add("xray")
+    if session is None or state.get("public"):
+        if direct_xray:
+            step("xray",add_xray,lambda: bool(current().get("xray_verified")))
+        for role in task["roles"]:
+            step(role,lambda: add_edge(role),lambda: any(x["role"]==role for x in current().get("access",{}).values()))
+        if wants_xray and (not direct_xray or task["roles"] and not current().get("xray_verified")):
+            step("xray",add_xray,lambda: bool(current().get("xray_verified")))
+    if task.get("admin"):
+        expected.add("admin")
+        def admin_ready():
+            latest=current()
+            plan=task["admin"]
+            if plan.get("kind")=="native":
+                if latest.get("native_admin",{}).get("host")!=plan["host"] or latest.get("admin_locked"):
+                    return False
+                check_native_dashboard(latest)
+                return True
+            return bool(latest.get("remote_panel")) and active("viazen-remote-panel.service")
+
+        step("admin",add_admin,admin_ready)
+    if task.get("substore"):
+        expected.add("substore")
+        step("substore",lambda: substore_install(planned_port=task["substore"]),
+             lambda: SUBSTATE.exists() and active("viazen-substore.service"))
+    if task.get("store_admin"):
+        def add_store_admin():
+            if not SUBSTATE.exists() or not active("viazen-substore.service"):
+                raise Stop("请先完成 Sub-Store 安装。")
+            sub=json.loads(SUBSTATE.read_text())
+            if state["zone"]:
+                if store_admin_host(current())==sub.get("publication",{}).get("domain"):
+                    raise Stop("Sub-Store 管理域名与现有订阅冲突。")
+                dns_for("store-admin")
+            substore_admin(current(),sub,plan=task["store_admin"],
+                           dns_token=dns_token if task["auto_dns"] else "")
+        expected.add("store-admin")
+        step("store-admin",add_store_admin,
+             lambda: bool(current().get("store_admin")) and active(STORE_ADMIN_SERVICE))
+    if plan:=task.get("aggregate"):
+        def add_aggregate():
+            nonlocal dns_token
+            if not SUBSTATE.exists() or not active("viazen-substore.service"):
+                raise Stop("请先完成本机 Sub-Store 安装。")
+            if state["zone"]:
+                dns_for("aggregate")
+                if task.get("native_dns01"):
+                    dns_token=dns_token or cloudflare_token(state["zone"])
+            automatic_aggregate(current(),plan,dns_token)
+
+        expected.update(("aggregate","aggregate-qr"))
+        if session is None or state.get("public"):
+            step("aggregate",add_aggregate,lambda: bool(published_aggregate(plan)))
+        publication=published_aggregate(plan)
+        if publication and (session is None or "aggregate-qr" not in attempted):
+            try:
+                check_direct_subscription(aggregate_url(publication,plan["collection"],"uri"),selected_addresses(plan))
+            except (Stop,OSError):
+                print("正式聚合复核未通过。保留原生订阅，暂不显示聚合二维码。")
+                if "aggregate" in finished:
+                    finished.remove("aggregate")
+                    updated=current()
+                    updated["wizard"]["finished"]=finished
+                    save(updated)
+            else:
+                step("aggregate-qr",aggregate_qr_tools,lambda: bool(shutil.which("qrencode")))
+                if session is None and confirm("在当前可信终端显示正式聚合地址与二维码"):
+                    show_aggregate(publication,plan["collection"])
+    if fed_plan:=task.get("federation"):
+        def add_federation():
+            if not SUBSTATE.exists() or not published_aggregate(task["aggregate"]):
+                raise Stop("请先完成本机正式 HTTPS 聚合发布。")
+            if fed_plan.get("mode")=="create":
+                fed_st=fed_create_group(fed_plan.get("group_name") or "viazen-mesh")
+                print(f"已创建联合聚合组 {fed_st['group_name']}（Group ID：{fed_st['group_id']}）。")
+                print("后续可从菜单 05 → 14 → 2 生成一次性邀请令牌供新 VPS 加入。")
+            elif fed_plan.get("mode")=="join":
+                if not FED_INVITE_PENDING.is_file():
+                    inv_tok=getpass.getpass("原一次性邀请令牌未保留，请重新粘贴（不回显）：").strip()
+                else:
+                    inv_tok=FED_INVITE_PENDING.read_text().strip()
+                try:
+                    fed_st=fed_join_group(inv_tok)
+                finally:
+                    FED_INVITE_PENDING.unlink(missing_ok=True)
+                print(f"已加入联合聚合组 {fed_st['group_name']}，当前成员：{', '.join(fed_member_slugs(fed_st).values())}。")
+            else:
+                raise Stop("未知联合聚合计划模式。")
+
+        expected.add("federation")
+        if session is None or published_aggregate(task.get("aggregate") or {}):
+            step("federation",add_federation,lambda: FEDSTATE.is_file() and active(FED_SERVICE))
+    step("bbr",lambda: bbr(automatic=True),lambda: output(["sysctl","-n","net.ipv4.tcp_congestion_control","net.core.default_qdisc"]).split()==["bbr","fq"])
+    step("fail2ban",lambda: ssh_protection(automatic=True),
+         lambda: bool(shutil.which("fail2ban-client")) and operation(["fail2ban-client","status","sshd"],check=False).returncode==0)
+    if session is not None and session.pending:
+        return
+    def enable_strict():
+        review=current()
+        smart_trial_health(review)
+        print("请先从实际客户端验证普通订阅刷新、代表性业务及已选增强，再尝试严格防护。")
+        print("尚未验收时可先返回主菜单，从 12 查看私密交付。")
+        if not confirm("实际客户端已通过必要验收，且可打开第二条 SSH 会话"):
+            raise Stop("保留基础防护及部署结果，实机验证后从菜单 01 续接。")
+        strict_guard(review,verify=smart_trial_health)
+
+    pending=(expected-{"firewall"})-set(finished)
+    core_pending=pending-{"cdn","tunnel"}
+    edge_pending=pending&{"cdn","tunnel"}
+    if not core_pending and not any(missing_plan(current(),task["modes"])) and not current().get("staged"):
+        if edge_pending:
+            print("可选边缘入口（"+ "、".join(sorted(edge_pending))+"）尚待处理，其余直连节点与核心后台已就绪。")
+            print("可现在开启严格防护第二 SSH 确认；后续补齐条件从菜单 01 续接边缘入口时会自动放行新端口。")
+        step("firewall",enable_strict,lambda: bool(current().get("strict_firewall")))
+    else:
+        print("严格防护尚未开始试用，基础防护继续生效。请先完成下列核心节点和附加任务，再开启第二 SSH 确认。")
+    state=current()
+    missing=list(missing_plan(state,task["modes"]))
+    if not missing and expected.issubset(finished) and not state.get("staged"):
+        state.pop("wizard")
+        save(state)
+        if PROGRESS is not None and session is not None and not session.blocked:
+            PROGRESS.set("dns_verify","done",detail="本轮新入口已校验，已有入口保持")
+        print("所有已选部署项目已通过本机检查。")
+    if PROGRESS is not None:
+        PROGRESS.render(running_note=False)
+    overview(state,ssh_instructions=False)
+    if state.get("native_admin"):
+        panel_info(state,authorization=False)
+    elif not state.get("remote_panel"):
+        print("管理后台 SSH 隧道备用入口见菜单 04。" if task.get("admin") else "管理后台使用所选的 SSH 隧道模式，见菜单 04。")
+    total=sum(count for _,count in task["modes"])
+    print("本机已登记节点",total-len(missing),"/",total)
+    if missing:
+        print("待完成节点","、".join(missing))
+        print("菜单 03 可查看已就绪的原生订阅及单节点"+("，含兼容订阅。" if state.get("xray_verified") else "。"))
+    if expected-set(finished):
+        print("附加任务未完成，从菜单 01 继续",", ".join(sorted(expected-set(finished))))
+    if session is not None and "aggregate-qr" in finished:
+        print("正式聚合地址及二维码见菜单 12 → 3。")
+    optional={"cdn":"CDN","tunnel":"Named Tunnel","substore":"Sub-Store","store-admin":"Sub-Store HTTPS",
+              "aggregate":"正式聚合","xray":"v2rayNG/v2rayN 订阅"}
+    unselected=[label for key,label in optional.items() if key not in expected]
+    if unselected:
+        print("未选择附加任务","、".join(unselected))
+    print("公网及客户端连接需从使用方网络验证。")
+
+
+def missing_plan(state,modes):
+    for code,count in modes:
+        for number in range(1,count+1):
+            tag,known=node_tags(state,code,number)
+            if not known.intersection(state.get("access",{})):
+                yield tag
+
+
+def node_name_migration_preview(state):
+    print("只读预览。先核对 Mihomo 策略组、sing-box 选择器及 App 收藏中的旧名引用。")
+    identity={**state,"node_naming":"scene","node_titles":{}}
+    names=state.get("access",{})
+    found=False
+    for role in sorted({item["role"] for item in names.values()}):
+        known_names={name for name,item in names.items() if item["role"]==role}
+        for code in NAMES:
+            for number in range(1,9):
+                preferred,candidates=node_tags(identity,code,number,role)
+                previous=sorted((candidates-{preferred}) & known_names)
+                if previous and preferred not in names and len(previous)==1:
+                    print(previous[0],"→",preferred)
+                    found=True
+    if not found:
+        print("没有适合自动生成映射的旧版技术名称。自定义名称保持原样。")
+    print("保留现有名称最安全。迁移前须同时规划官方入站标签、ViaZen 端口记录及客户端引用。")
+    print("不要在官方面板单独重命名 CDN 或 Tunnel 入站，也不要因此重同步防火墙。")
+
+
+def admin_choice(name,taken):
+    mode=ask("后台访问：0 官方原生 HTTPS；1 Nginx 双层认证；2 Nginx 严格白名单；3 仅 SSH",0)
+    if mode=="0":
+        return {"host":name,"kind":"native"}
+    if mode=="3":
+        return None
+    if mode not in ("1","2"):
+        raise Stop("后台访问模式无效。")
+    network=None
+    if mode=="2":
+        network=ipaddress.ip_network(ask("管理员来源公网 IP 或小范围网段"),strict=True)
+        if not network.is_global or network.prefixlen<(24 if network.version==4 else 64):
+            raise Stop("严格模式需要公网管理员地址或最小允许范围。")
+    selected=next((p for p in range(24497,24561) if p not in taken),None)
+    if selected is None:
+        raise Stop("没有可自动分配的后台端口。")
+    print("后台计划",f"https://{name}:{selected}",str(network) if network else "独立认证与登录限速")
+    return {"host":name,"port":selected,"network":str(network) if network else None}
+
+
+def check_native_dashboard(state,*,address=None):
+    url=panel_origin(state)+"/"+state["panel_path"]+"/"
+    opener=panel_opener(state,address=address)
+    with opener.open(url+"login",timeout=6) as reply:
+        if reply.status!=200:
+            raise Stop("官方 HTTPS 登录页不可用。")
+    try:
+        with opener.open(url+"apiv2/settings",timeout=6) as reply:
+            if json.loads(reply.read(65536)).get("success") is not False:
+                raise Stop("官方 API 未明确拒绝未授权请求。")
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (401,403,404):
+            raise
+
+
+def native_api(state,token=None):
+    for attempt in range(24):
+        try:
+            check_native_dashboard(state)
+            break
+        except (Stop,OSError,ValueError):
+            if attempt==23:
+                raise Stop("官方原生后台未通过可信 HTTPS 与未授权访问复查。") from None
+            time.sleep(.25)
+    return Panel(state,use_initial=True,token=token)
+
+
+def native_dashboard(state,plan,*,dns_token="",automatic=False,reuse=None):
+    require_root()
+    firewall_conflict()
+    if state.get("remote_panel") or active("viazen-remote-panel.service"):
+        raise Stop("请先关闭旧 Nginx 后台，再启用官方原生 HTTPS。")
+    if state.get("admin_locked") or state.get("staged"):
+        raise Stop("当前有待恢复的后台或节点事务。")
+    journal=BASE/"native-admin-transition.json"
+    if journal.exists():
+        raise Stop("发现未完成的后台切换。请先从菜单 04 恢复。")
+    domain=plan["host"]
+    protect_domain(domain)
+    if ip_identity(domain):
+        if state["address"]!=valid_ip(domain,ip_identity(domain).version):
+            raise Stop("后台 IP 与安装记录不一致。")
+    else:
+        verify_direct_dns(host(domain),selected_addresses(state),wait=automatic)
+        if domain in (state["domain"],sub_host(state)):
+            raise Stop("后台域名需独立。")
+    cert,key=CERTS/"fullchain.pem",CERTS/"privkey.pem"
+    source="shared-native"
+    if ip_identity(domain) and domain==sub_host(state) and state.get("certificate_source"):
+        verify_names(cert,key,[domain])
+    else:
+        directory=CERTS/"native-admin"
+        sui_tls_directory(CERTS)
+        gid=sui_tls_directory(directory)
+        cert,key=directory/"fullchain.pem",directory/"privkey.pem"
+        if reuse:
+            data,source=reuse
+        else:
+            data,source=certificate_material([domain],"native-admin",
+                email_hint=state.get("wizard",{}).get("email",""),dns_token=dns_token,automatic=automatic,ipv6=ipv6_enabled(state))
+        for path,blob in zip((cert,key),data):
+            atomic(path,blob,0o640)
+            os.chown(path,0,gid)
+    verify_sui_tls_access(cert,key)
+    panel=Panel(state,use_initial=True)
+    old=panel.call("settings")
+    configured={"webListen":direct_listen(state),"webDomain":domain,"webCertFile":str(cert),"webKeyFile":str(key)}
+    previous={name:old.get(name,"") for name in configured}
+    new={**state,"native_admin":{"host":domain,"previous":previous,"certificate_source":source},"admin_locked":True}
+    registry=snapshot_acme_registry()
+    atomic(journal,json.dumps(new["native_admin"]))
+    changing=False
+    try:
+        refresh_guard(new)
+        changing=True
+        panel.put("settings","edit",configured)
+        operation(["systemctl","restart","s-ui.service"])
+        verified=native_api(new,panel.token)
+        if any(verified.call("settings").get(name)!=value for name,value in configured.items()):
+            raise Stop("官方原生后台配置回读不一致。")
+        bound=listeners().get(("tcp",new["panel_port"]),[])
+        if not any(address.rsplit(":",1)[0] in {"0.0.0.0","[::]","*"} and '"sui"' in details
+                   for address,details in bound):
+            raise Stop("官方 HTTPS 后台未确认对所选公网地址族监听。")
+        if ipv6_enabled(new):
+            check_native_dashboard(new,address="::1")
+        if state.get("public"):
+            subscription(state,state["client_name"])
+        bind_certificate(source,cert,key,"s-ui.service",domain,state["panel_port"])
+        new.pop("admin_locked")
+        save(new)
+        refresh_guard(new)
+    except (Stop,OSError,ValueError,KeyboardInterrupt):
+        restore_acme_registry(registry)
+        refresh_guard(state)
+        save(state)
+        try:
+            if changing:
+                try:
+                    panel.call("settings")
+                    rollback=panel
+                except Stop:
+                    rollback=Panel(new,use_initial=True,token=panel.token)
+                rollback.put("settings","edit",previous)
+                operation(["systemctl","restart","s-ui.service"])
+            journal.unlink()
+        except (Stop,OSError):
+            print("公网管理端口保持关闭。请从菜单 04 恢复未完成的原生切换。")
+        raise
+    journal.unlink()
+    panel_info(new,authorization=False)
+
+
+def manage_dashboard(state):
+    journal=BASE/"native-admin-transition.json"
+    native=state.get("native_admin")
+    if native or journal.exists():
+        if not confirm("关闭公网原生 HTTPS 并恢复原 S-UI 监听设置"):
+            return
+        saved=native or json.loads(journal.read_text())
+        blocked={**state,"admin_locked":True}
+        refresh_guard(blocked)
+        save(blocked)
+        outgoing={**state,"native_admin":saved}
+        try:
+            check_native_dashboard(outgoing)
+        except (Stop,OSError,ValueError):
+            plain=dict(state)
+            plain.pop("native_admin",None)
+            client=Panel(plain,use_initial=True)
+        else:
+            client=Panel(outgoing,use_initial=True)
+        client.put("settings","edit",saved["previous"])
+        operation(["systemctl","restart","s-ui.service"])
+        blocked.pop("native_admin",None)
+        blocked.pop("admin_locked")
+        refresh_guard(blocked)
+        save(blocked)
+        journal.unlink(missing_ok=True)
+        panel_info(blocked,authorization=False)
+        return
+    if state.get("remote_panel"):
+        old=state["remote_panel"]
+        print("当前 Nginx HTTPS",f"{old['domain']}:{old['port']}","· SSH 隧道可作备用")
+        action=menu_choice("1 切至官方原生 HTTPS；2 关闭 Nginx 并保留 SSH；0 返回",range(3),0)
+        if action=="2":
+            remote_panel(state)
+        elif action=="1":
+            switch_from_nginx(state,old)
+        return
+    name=ask("独立后台域名或本机公网 IPv4",f"admin-{state['label']}.{state['zone']}" if state.get("zone") else state["address"])
+    plan=admin_choice(name,used_ports())
+    if plan and confirm("启用指定的 HTTPS 管理方式"):
+        if plan.get("kind")=="native":
+            native_dashboard(state,plan)
+        else:
+            remote_panel(state,plan=plan,interactive=True)
+
+
+def switch_from_nginx(state,old):
+    unit="viazen-remote-panel.service"
+    domain=old["domain"]
+    if not active(unit):
+        raise Stop("原 Nginx 服务未运行，请先核对现有入口。")
+    if not old.get("shared_native"):
+        tree=BASE/"remote-panel"
+        data=verify_names(tree/"fullchain.pem",tree/"privkey.pem",[domain])
+        source=old.get("certificate_source")
+        # v2.0.0 did not record the certificate source on this entry. Recover it
+        # only from a matching ACME record for this service and leaf path.
+        if not source:
+            for item in (ACME/"registry").glob("*.json"):
+                config=json.loads(item.read_text())
+                if config.get("cert")==str(tree/"fullchain.pem") and config.get("service")==unit:
+                    source="acme:"+item.stem
+                    break
+        reuse=(data,source or "import")
+        if reuse[1]=="import":
+            print("将复用有效证书。未确认自动续期登记，请在 07 → 2 核对。")
+    else:
+        reuse=None
+    print("新后台",f"https://{url_host(domain)}:{state['panel_port']}/","· 继续使用 S-UI 官方账号")
+    print("切换会重启 S-UI 一次，节点和订阅可能短暂中断。旧后台仅在新后台检查通过后停用。")
+    print("失败时恢复原 S-UI 设置和 Nginx 入口。请先保留当前 SSH，核对新端口可经云防护访问。")
+    if not confirm("切换后台认证并复用本机有效证书"):
+        return
+    existing=dict(state)
+    existing.pop("remote_panel")
+    record=ACME/"registry"/(reuse[1][5:]+".json") if reuse and reuse[1].startswith("acme:") else None
+    prior=record.read_bytes() if record else None
+    operation(["systemctl","stop",unit],name="暂时关闭 Nginx 管理入口")
+    try:
+        native_dashboard(existing,{"host":domain,"kind":"native"},reuse=reuse)
+    except (Stop,OSError,ValueError,KeyboardInterrupt):
+        if record:
+            atomic(record,prior)
+        save(state)
+        refresh_guard(state)
+        operation(["systemctl","start",unit],name="恢复原 Nginx 管理入口")
+        raise
+    operation(["systemctl","disable",unit],name="完成旧管理入口停用")
+
+
+def ensure_web_server_binary(package,units):
+    binary=shutil.which(package)
+    if binary:
+        return binary
+    for unit in units:
+        if output(["systemctl","show",unit,"-p","LoadState","--value"])!="not-found":
+            raise Stop(f"发现已有 {unit} 服务定义但未找到程序，请核对后再重试。")
+    masked=[]
+    try:
+        for unit in units:
+            operation(["systemctl","mask","--runtime",unit])
+            masked.append(unit)
+        operation(["apt-get","update"],timeout=300)
+        operation(["apt-get","-o","DPkg::Lock::Timeout=120","install","-y","--no-install-recommends",package],timeout=420)
+    finally:
+        try:
+            for unit in masked:
+                if any((directory/unit).is_file() for directory in (Path("/usr/lib/systemd/system"),Path("/lib/systemd/system"))):
+                    operation(["systemctl","disable",unit])
+        finally:
+            for unit in reversed(masked):
+                operation(["systemctl","unmask","--runtime",unit],check=False)
+    binary=shutil.which(package)
+    if not binary:
+        raise Stop(f"{package} 未能安装，管理请继续使用 SSH 隧道。")
+    return binary
+
+
+def ensure_nginx():
+    return ensure_web_server_binary("nginx",("nginx.service",))
+
+
+def nginx_auth(authdir,username):
+    import grp
+    account=grp.getgrnam("www-data")
+    if authdir.exists() and not (authdir/".managed").is_file():
+        raise Stop("存在未知认证目录，未覆盖。")
+    authdir.mkdir(mode=0o750,exist_ok=True); os.chown(authdir,0,account.gr_gid); authdir.chmod(0o750)
+    atomic(authdir/".managed","ViaZen\n")
+    password=secrets.token_urlsafe(24)
+    encoded=subprocess.run(["openssl","passwd","-6","-stdin"],input=(password+"\n").encode(),capture_output=True,check=False)
+    if encoded.returncode!=0 or not encoded.stdout.startswith(b"$6$"):
+        raise Stop("无法生成外层独立认证凭据。")
+    auth=authdir/"users"
+    atomic(auth,(username+":").encode()+encoded.stdout,0o640)
+    os.chown(auth,0,account.gr_gid)
+    return password,auth
+
+
+def remote_panel(state,*,plan=None,dns_token="",interactive=False):
+    if not active("s-ui.service") or not active("viazen-guard.service"):
+        raise Stop("需要 S-UI 和本机隔离服务健康运行。")
+    panel_unit=UNITS/"viazen-remote-panel.service"
+    if state.get("remote_panel"):
+        p=state["remote_panel"]
+        print(f"HTTPS 后台 https://{p['domain']}:{p['port']}/{state['panel_path']}/")
+        if confirm("关闭独立 HTTPS 管理入口（原 SSH 隧道保留）"):
+            operation(["systemctl","disable","--now","viazen-remote-panel.service"])
+            state.pop("remote_panel")
+            save(state)
+        return
+    if active("viazen-remote-panel.service"):
+        raise Stop("发现已有独立后台，未覆盖。")
+    value=plan["host"] if plan else ask("独立灰云管理子域名，或本站已验证的公网 IP")
+    domain=valid_ip(value) if ip_identity(value) else host(value)
+    protect_domain(domain)
+    if ip_identity(domain):
+        if domain!=state["address"]:
+            raise Stop("IP 后台须使用 ViaZen 安装时核实的公网 IPv4。")
+    elif domain in {state["domain"],sub_host(state),*(i["host"] for i in state.get("ingress",{}).values())}:
+        raise Stop("管理域名必须独立。")
+    else:
+        verify_direct_dns(domain,state["address"])
+    if plan is None:
+        plan=admin_choice(domain,used_ports())
+        if not plan:
+            panel_info(state,authorization=False)
+            return
+        interactive=True
+    p=plan["port"]
+    if p in used_ports() or state.get("strict_firewall") and p not in state["strict_firewall"]["extra_tcp"]:
+        raise Stop("端口已占用，或尚未在默认拒绝策略中显式保留。")
+    network=plan["network"]
+    source_acl=f"allow 127.0.0.1;\n    allow {network};\n    deny all;" if network else ""
+    if interactive and not confirm("启用上述 HTTPS 后台并安装缺失的 Nginx"):
+        return
+    def bound_to_loopback():
+        sockets=listeners().get(("tcp",state["panel_port"]),[])
+        return bool(sockets) and all(addr.startswith(("127.","[::1]:")) and '"sui"' in owner for addr,owner in sockets)
+    if not bound_to_loopback():
+        panel=Panel(state,use_initial=True)
+        panel.put("settings","edit",{"webListen":"127.0.0.1"})
+        operation(["systemctl","restart","s-ui.service"],name="将原 S-UI 管理端口限制到回环")
+        for _ in range(20):
+            if bound_to_loopback():
+                break
+            time.sleep(.25)
+        else:
+            raise Stop("无法确认原始 S-UI 管理端口仅在回环监听。请使用 SSH 隧道。")
+    nginx=ensure_nginx()
+    reuse_ip=ip_identity(domain) and state.get("certificate_source") and domain==sub_host(state)
+    if reuse_ip:
+        verify_names(CERTS/"fullchain.pem",CERTS/"privkey.pem",[domain])
+        certificate_source="shared-native"
+    else:
+        blob,certificate_source=certificate_material([domain],"panel",dns_token=dns_token,
+            email_hint=state.get("wizard",{}).get("email","") if not interactive else "",automatic=not interactive)
+    password,auth=nginx_auth(Path("/etc/viazen-panel-auth"),"viazen-gate")
+    location=BASE/"remote-panel"
+    cert,key,conf=(location/n for n in ("fullchain.pem","privkey.pem","nginx.conf"))
+    if reuse_ip:
+        cert,key=CERTS/"fullchain.pem",CERTS/"privkey.pem"
+    else:
+        atomic(cert,blob[0]); atomic(key,blob[1])
+    native=state["panel_path"]
+    atomic(conf,f"""user www-data;
+pid /run/viazen-remote-panel.pid;
+error_log /dev/null crit;
+events {{ worker_connections 64; }}
+http {{
+  access_log off;
+  server_tokens off;
+  limit_req_zone $binary_remote_addr zone=admin_ip:1m rate=2r/s;
+  limit_req_zone $server_name zone=admin_total:1m rate=10r/s;
+  limit_req_zone $binary_remote_addr zone=admin_login:1m rate=6r/m;
+  limit_req_status 429;
+  server {{
+    listen 0.0.0.0:{p} ssl;
+    server_name {domain};
+    ssl_certificate {cert};
+    ssl_certificate_key {key};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    {source_acl}
+    auth_basic "ViaZen Admin";
+    auth_basic_user_file {auth};
+    if ($host != "{domain}") {{ return 421; }}
+    location / {{ return 404; }}
+    location ^~ /{native}/apiv2/ {{ return 404; }}
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header Authorization "";
+    location = /{native}/api/login {{
+      limit_req zone=admin_login burst=3 nodelay;
+      limit_req zone=admin_total burst=10 nodelay;
+      proxy_pass http://127.0.0.1:{state["panel_port"]};
+    }}
+    location /{native}/ {{
+      limit_req zone=admin_ip burst=24 nodelay;
+      limit_req zone=admin_total burst=40 nodelay;
+      proxy_pass http://127.0.0.1:{state["panel_port"]};
+    }}
+  }}
+}}
+""")
+    try:
+        operation([nginx,"-t","-c",conf])
+        substore_unit("viazen-remote-panel.service",f"""[Unit]
+Description=ViaZen source-restricted S-UI HTTPS proxy
+Requires=s-ui.service
+After=s-ui.service
+[Service]
+Type=simple
+ExecStart={nginx} -c {conf} -g 'daemon off;'
+ExecReload={nginx} -c {conf} -s reload
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+[Install]
+WantedBy=multi-user.target
+""")
+        operation(["systemctl","daemon-reload"])
+        operation(["systemctl","enable","--now","viazen-remote-panel.service"])
+        token=base64.b64encode(("viazen-gate:"+password).encode()).decode()
+        for authorized,expected in ((False,401),(True,200)):
+            ctx=ssl.create_default_context()
+            for attempt in range(12):
+                try:
+                    raw=socket.create_connection(("127.0.0.1",p),timeout=5)
+                    break
+                except OSError:
+                    if attempt==11: raise
+                    time.sleep(.25)
+            with ctx.wrap_socket(raw,server_hostname=domain) as conn:
+                header=f"Authorization: Basic {token}\r\n" if authorized else ""
+                conn.sendall(f"GET /{native}/login HTTP/1.1\r\nHost: {domain}:{p}\r\n{header}Connection: close\r\n\r\n".encode())
+                reply=http.client.HTTPResponse(conn)
+                reply.begin()
+                if reply.status!=expected:
+                    raise Stop("远程入口未通过独立认证检测。")
+        bind_certificate(certificate_source,cert,key,"viazen-remote-panel.service",domain,p)
+        state["remote_panel"]={"domain":domain,"port":p,"network":network,"shared_native":bool(reuse_ip),
+                               "certificate_source":certificate_source}
+        save(state)
+    except (Stop,OSError):
+        operation(["systemctl","disable","--now","viazen-remote-panel.service"],check=False)
+        raise
+    print(f"远程后台 https://{domain}:{p}/{native}/")
+    print("外层账号 viazen-gate，随机密码",password)
+    print("通过外层认证后，继续使用独立 S-UI 管理员登录。")
+
+
+def ingress_menu(state):
+    choice=ask("1 CDN，2 命名 Tunnel，3 为 IP 安装增加灰云域名节点，0 返回",0)
+    role={"1":"cdn","2":"tunnel","3":"domain"}.get(choice)
+    if not role:
+        return
+    if not state.get("public") or state.get("staged"):
+        raise Stop("现有订阅未就绪或存在未恢复批次。")
+    if role=="domain" and not ip_identity(state["domain"]):
+        raise Stop("此兼容入口用于保留旧 IP 订阅的部署。")
+    token=""
+    if not ingress(state,role):
+        if not state.get("zone"):
+            state["zone"]=host(ask("节点及入口所在的授权 DNS 区域"))
+            protect_domain(state["zone"])
+        entry=entry_options(state,role)
+        state.setdefault("ingress",{})[role]=entry
+        if role=="cdn":
+            token=cloudflare_token(state["zone"])
+            check_cloudflare_token(state["zone"],token)
+            check_planned_cdn(state,token)
+            CF_SESSION_TOKENS[state["zone"]]=token
+        token=dns_workflow(state,[role]) or token
+        save(state)
+    elif role=="cdn" and not any(item["role"]==role for item in state.get("access",{}).values()):
+        token=cloudflare_token(state["zone"])
+        check_planned_cdn(state,token)
+        try:
+            dns_api_plan(state["zone"],dns_plan(state,[role]),token,write=False)
+        except Stop:
+            print("原计划的 CDN 记录尚未通过核对。")
+            CF_SESSION_TOKENS[state["zone"]]=token
+            token=dns_workflow(state,[role]) or token
+    batch(role=role,dns_token=token)
+
+
+def alias_subscription(state,alias,name):
+    path=f"/{state['sub_path']}/{urllib.parse.quote(name,safe='')}"
+    return f"https://{alias['host']}:{alias['port']}{path}"
+
+
+def manage_subscription_alias(state):
+    service="viazen-subscription-alias.service"
+    unit=UNITS/service
+    conf=BASE/"subscription-alias.Caddyfile"
+    if alias:=state.get("subscription_alias"):
+        for _,name in subscription_targets(state):
+            check_direct_subscription(alias_subscription(state,alias,name),selected_addresses(state))
+        if confirm("停止第二域名订阅，原 IP 原生订阅保持"):
+            operation(["systemctl","disable","--now",service])
+            current_state={**state}
+            current_state.pop("subscription_alias")
+            refresh_guard(current_state)
+            save(current_state)
+            unit.unlink(missing_ok=True)
+            conf.unlink(missing_ok=True)
+            operation(["systemctl","daemon-reload"])
+        return
+    entry=ingress(state,"domain")
+    if (not state.get("public") or state.get("staged") or not ip_identity(sub_host(state)) or not entry
+            or not any(node["role"]=="domain" for node in state.get("access",{}).values())):
+        raise Stop("先从菜单 06 → 3 添加并验证域名节点，再开启第二域名订阅。")
+    caddy=shutil.which("caddy")
+    if not caddy or unit.exists() or conf.exists():
+        raise Stop("需准备可用的系统 Caddy，并核对当前没有此受管服务的冲突。")
+    domain=host(entry["host"])
+    verify_direct_dns(domain,selected_addresses(state))
+    exposed=port(ask("第二域名 HTTPS 订阅独立端口",24497))
+    if exposed in used_ports() or exposed in firewall_protected(state,listeners()):
+        raise Stop("拟用端口已被占用或受保护。")
+    cert,key=(CERTS/"domain"/name for name in ("fullchain.pem","privkey.pem"))
+    check_tls(cert,key,domain)
+    native=sub_host(state)
+    upstream=state["sub_port"]
+    subscription(state,state["client_name"])
+    names=[name for _,name in subscription_targets(state)]
+    if any(not re.fullmatch(r"[A-Za-z0-9_-]{16,96}",name) for name in names) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}",state["sub_path"]):
+        raise Stop("订阅标识不适用第二入口，请核对官方路径。")
+    paths=" ".join(f"/{state['sub_path']}/{name}" for name in names)
+    if not confirm("发布第二域名 HTTPS 订阅，仅开放已验证的官方订阅路径"):
+        return
+    bind_address=direct_listen(state)
+    atomic(conf,f"""{{
+ admin off
+ auto_https off
+}}
+https://{domain}:{exposed} {{
+ bind {bind_address}
+ tls {{$CREDENTIALS_DIRECTORY}}/fullchain.pem {{$CREDENTIALS_DIRECTORY}}/privkey.pem
+ @subscriptions {{
+  method GET HEAD
+  path {paths}
+ }}
+ handle @subscriptions {{
+  reverse_proxy https://127.0.0.1:{upstream} {{
+   header_up Host {url_host(native)}:{upstream}
+   header_down -Location
+   header_down Cache-Control "private, no-store"
+   transport http {{
+    tls_server_name {native}
+   }}
+  }}
+ }}
+ respond 404
+}}
+""")
+    substore_unit(service,f"""[Unit]
+Description=ViaZen read-only second HTTPS subscription name
+Requires=viazen-guard.service s-ui.service
+After=viazen-guard.service s-ui.service
+[Service]
+ExecStart={caddy} run --config %d/Caddyfile --adapter caddyfile
+LoadCredential=Caddyfile:{conf}
+LoadCredential=fullchain.pem:{cert}
+LoadCredential=privkey.pem:{key}
+Environment=HOME=/run/viazen-subscription-alias
+RuntimeDirectory=viazen-subscription-alias
+RuntimeDirectoryMode=0700
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=null
+StandardError=null
+[Install]
+WantedBy=multi-user.target
+""")
+    alias={"host":domain,"port":exposed}
+    final={**state,"subscription_alias":alias}
+    try:
+        refresh_guard({**state,"staged":[exposed]})
+        operation(["systemctl","daemon-reload"])
+        operation(["systemctl","enable","--now",service])
+        for attempt in range(15):
+            try:
+                for name in names:
+                    check_direct_subscription(alias_subscription(state,alias,name),selected_addresses(state))
+                break
+            except Stop:
+                if attempt==14:
+                    raise
+                time.sleep(.3)
+        view={**state,"subscription_domain":domain,"sub_port":exposed}
+        subscription(view,"viazen-alias-unauthorized",reject=True)
+        refresh_guard(final)
+        save(final)
+    except (Stop,OSError,ValueError,KeyboardInterrupt):
+        operation(["systemctl","disable","--now",service],check=False)
+        unit.unlink(missing_ok=True)
+        conf.unlink(missing_ok=True)
+        operation(["systemctl","daemon-reload"],check=False)
+        refresh_guard(state)
+        raise
+    print("原 IP 原生订阅保持。第二域名订阅已通过 HTTPS 下载和私密路径验证，见菜单 03 → 9。")
+
+
+def migrate_store_admin_domain(state,sub,target_domain,*,dns_token="",automatic=False,dns_wait=False):
+    entry=state.get("store_admin")
+    if not entry or not sub.get("owned") or not active(STORE_ADMIN_SERVICE):
+        raise Stop("需要运行中的受管 Sub-Store HTTPS 后台才能迁移至域名。")
+    target_domain=host(target_domain)
+    if ip_identity(target_domain):
+        raise Stop("目标地址必须为合法域名。")
+    protect_domain(target_domain)
+    if entry["domain"]==target_domain:
+        return state
+    if target_domain==sub.get("publication",{}).get("domain"):
+        raise Stop("Sub-Store 管理域名与正式聚合域名冲突。")
+    nginx=shutil.which("nginx")
+    if not nginx:
+        raise Stop("缺少现有管理入口使用的 Nginx。")
+    check_store_admin_prereqs(nginx)
+    location=BASE/"substore-admin"
+    conf,chain,key=(location/n for n in ("nginx.conf","fullchain.pem","privkey.pem"))
+    auth=Path("/etc/viazen-store-auth/users")
+    if conf.is_symlink() or not all(f.is_file() for f in (conf,chain,key,auth)):
+        raise Stop("Sub-Store HTTPS 配置、证书或认证文件不完整。")
+    use_ipv4=ipv4_enabled(state)
+    dual,ipv6_note=store_admin_ipv6_ready(state,target_domain,existing_conf=conf.read_bytes(),network=entry.get("network"))
+    if ipv6_note:
+        print(ipv6_note)
+    if not use_ipv4 and not dual:
+        raise Stop(ipv6_note or "纯 IPv6 主机尚未满足目标域名的 IPv6 与 AAAA 条件，已保留原配置。")
+    expected_addrs=selected_addresses(state) if (dual or not use_ipv4) else (state["address"],)
+    verify_direct_dns(target_domain,expected_addrs,wait=bool(automatic or dns_wait))
+    blob,source=certificate_material([target_domain],"store-admin",dns_token=dns_token,
+                                     email_hint=state.get("wizard",{}).get("email","") if automatic else "",
+                                     automatic=automatic,ipv6=dual)
+    originals={f:f.read_bytes() for f in (conf,chain,key)}
+    reg_snap=snapshot_acme_registry()
+    state_before=json.loads(json.dumps(state))
+    guard_changed=False
+    state_saved=False
+    p=entry["port"]
+    desired=store_admin_config(target_domain,p,entry.get("network"),sub["port"],chain,key,auth,ipv6=dual,ipv4=use_ipv4).encode()
+    try:
+        atomic(chain,blob[0]); atomic(key,blob[1]); atomic(conf,desired)
+        operation([nginx,"-t","-c",conf],name="核验域名化后的 Sub-Store 管理与分享配置")
+        operation(["systemctl","reload",STORE_ADMIN_SERVICE])
+        password=private_record(STORE_ADMIN_PASSWORD)
+        pwd=password.strip() if password else None
+        for attempt in range(12):
+            try:
+                store_admin_https_probe(target_domain,p,sub,pwd,nginx=nginx,chain=chain,key=key,positive_share=True)
+                break
+            except (Stop,OSError,http.client.HTTPException):
+                if attempt==11:
+                    raise
+                time.sleep(.25)
+        bind_certificate(source,chain,key,STORE_ADMIN_SERVICE,target_domain,p)
+        updated={**state,"store_admin":{**entry,"domain":target_domain,"certificate_source":source,"ipv6":bool(dual)}}
+        guard_changed=True
+        refresh_guard(updated)
+        state_saved=True
+        save(updated)
+        return updated
+    except (Stop,OSError,ValueError,http.client.HTTPException,KeyboardInterrupt):
+        for f,data in originals.items():
+            atomic(f,data)
+        operation(["systemctl","reload",STORE_ADMIN_SERVICE],check=False)
+        restore_acme_registry(reg_snap)
+        if state_saved:
+            try: save(state_before)
+            except (Stop,OSError): pass
+        if guard_changed:
+            try: refresh_guard(state_before)
+            except (Stop,OSError): pass
+        raise
+
+
+def migrate_aggregate_domain(state,sub,target_domain,*,dns_token="",automatic=False,dns_wait=False):
+    pub=sub.get("publication")
+    if not pub or not sub.get("owned") or not active("viazen-aggregate.service"):
+        raise Stop("需要运行中的受管正式聚合服务才能迁移至域名。")
+    if pub.get("origin_nets"):
+        raise Stop("当前正式聚合使用橙云回源，不能直接按灰云域名迁移，已保留原配置。")
+    target_domain=host(target_domain)
+    if ip_identity(target_domain):
+        raise Stop("目标地址必须为合法域名。")
+    protect_domain(target_domain)
+    if pub["domain"]==target_domain:
+        return sub
+    if target_domain==state.get("store_admin",{}).get("domain"):
+        raise Stop("正式聚合域名与 Sub-Store 管理域名冲突。")
+    nginx=shutil.which("nginx")
+    if not nginx:
+        raise Stop("缺少现有聚合入口使用的 Nginx。")
+    location=BASE/"aggregate"
+    conf,chain,key=(location/n for n in ("nginx.conf","fullchain.pem","privkey.pem"))
+    if conf.is_symlink() or not all(f.is_file() for f in (conf,chain,key)):
+        raise Stop("正式聚合配置或证书文件不完整。")
+    addresses=tuple(pub.get("origin_addresses",[pub.get("origin_address",state["address"])]))
+    verify_direct_dns(target_domain,addresses,wait=bool(automatic or dns_wait))
+    blob,source=certificate_material([target_domain],"aggregate",dns_token=dns_token,
+                                     email_hint=state.get("wizard",{}).get("email","") if automatic else "",
+                                     automatic=automatic,ipv6=any(":" in a for a in addresses))
+    originals={f:f.read_bytes() for f in (conf,chain,key)}
+    reg_snap=snapshot_acme_registry()
+    sub_before=SUBSTATE.read_bytes()
+    sub_saved=False
+    old_domain=pub["domain"]
+    exposed=pub["port"]
+    old_conf=originals[conf].decode()
+    server_marker=f"server_name {old_domain};"
+    url_marker=f"https://{url_host(old_domain)}:{exposed}/"
+    enabled_cols=[rec for rec in pub.get("collections",{}).values() if rec.get("enabled") and rec.get("secret")]
+    if old_conf.count(server_marker)!=1 or (enabled_cols and old_conf.count(url_marker)<len(enabled_cols)):
+        raise Stop("正式聚合 Nginx 配置结构与受管模板不一致（可能已人工修改），已拒绝自动迁移并保留原配置。")
+    updated_conf=old_conf.replace(server_marker,f"server_name {target_domain};",1)
+    updated_conf=updated_conf.replace(url_marker,f"https://{target_domain}:{exposed}/")
+    if updated_conf==old_conf:
+        raise Stop("未能安全替换正式聚合配置中的旧主机名，已保留原配置。")
+    try:
+        atomic(chain,blob[0]); atomic(key,blob[1]); atomic(conf,updated_conf)
+        operation([nginx,"-t","-c",conf],name="核验域名化后的正式聚合配置")
+        operation(["systemctl","restart","viazen-aggregate.service"])
+        for _ in range(15):
+            try:
+                readiness({"host":target_domain},exposed)
+                break
+            except OSError:
+                time.sleep(.2)
+        else:
+            raise Stop("未通过域名化后的正式聚合 HTTPS 身份验证。")
+        checks=[("/api/subs",404)]
+        for rec in pub.get("collections",{}).values():
+            if rec.get("enabled") and rec.get("secret"):
+                checks.append(("/"+rec["secret"]+"/uri",200))
+        ctx=ssl.create_default_context()
+        for route,expected in checks:
+            with ctx.wrap_socket(socket.create_connection(("127.0.0.1",exposed),timeout=8),server_hostname=target_domain) as sock:
+                sock.sendall(f"GET {route} HTTP/1.1\r\nHost: {target_domain}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                reply=http.client.HTTPResponse(sock)
+                reply.begin()
+                if reply.status!=expected or (expected==200 and "no-store" not in (reply.getheader("Cache-Control") or "")):
+                    raise Stop("域名化后的正式聚合下载或路径隔离复验失败。")
+        bind_certificate(source,chain,key,"viazen-aggregate.service",target_domain,exposed)
+        updated_sub={**sub,"publication":{**pub,"domain":target_domain,"certificate_source":source,"zone":state.get("zone","")}}
+        atomic(SUBSTATE,json.dumps(updated_sub))
+        sub_saved=True
+        return updated_sub
+    except (Stop,OSError,ValueError,http.client.HTTPException,KeyboardInterrupt):
+        for f,data in originals.items():
+            atomic(f,data)
+        operation(["systemctl","restart","viazen-aggregate.service"],check=False)
+        restore_acme_registry(reg_snap)
+        if sub_saved:
+            try: atomic(SUBSTATE,sub_before)
+            except (Stop,OSError): pass
+        raise
+
+
+def upgrade_ip_to_domain(state):
+    if not ip_identity(state["domain"]):
+        raise Stop("当前部署已是域名模式，无需执行无域名升级。")
+    if not state.get("public") or state.get("staged"):
+        raise Stop("现有 IP 原生订阅未就绪或存在未恢复批次，请先修复后再升级。")
+    subscription(state,state["client_name"])
+    print("将按可续接分阶段流程升级为域名部署：原有 IP 节点、IP 原生订阅与集合密文保持不变；如中途受阻可安全重跑 07 → 5 续接。")
+    prev_mig=state.get("domain_migration") or {}
+    steps=dict(prev_mig.get("steps") or {})
+    origin_ip=prev_mig.get("origin_ip") or state["domain"]
+
+    def save_mig(cur,overall="进行中"):
+        merged={**cur,"domain_migration":{"origin_ip":origin_ip,"zone":cur.get("zone",""),"steps":dict(steps),"overall":overall}}
+        save(merged)
+        return merged
+
+    def print_summary(overall):
+        labels={
+            "zone":"根域名区域","domain_dns":"域名节点 DNS","domain_nodes":"域名节点部署",
+            "subscription_alias":"第二域名原生订阅","store_admin_dns":"Sub-Store 管理 DNS",
+            "store_admin_migrate":"Sub-Store 管理迁移","aggregate_dns":"正式聚合 DNS",
+            "aggregate_migrate":"正式聚合迁移",
+        }
+        status_text={
+            "done":"已完成","skipped":"用户主动跳过","waiting_dns":"等待 DNS 生效",
+            "waiting_cert":"等待证书就绪","pending":"待续接","failed":"失败（已保留原 IP 服务）",
+            "not_applicable":"不适用",
+        }
+        print(f"无域名升级为域名部署状态：{overall}")
+        for key,title in labels.items():
+            if key in steps:
+                print(f"  - {title}：{status_text.get(steps[key],steps[key])}")
+
+    def is_dns_pending(err):
+        text=str(err)
+        return any(k in text for k in ("DNS","解析","灰云"))
+
+    def ensure_role_dns(cur,role,target_domain,expected_addrs):
+        want={ip_identity(a).compressed for a in expected_addrs if ip_identity(a)}
+        got={ip_identity(a).compressed for a in dns_addresses(target_domain) if ip_identity(a)}
+        if got and got==want:
+            return "done","",False
+        planned_state={**cur,"migration_hosts":{**(cur.get("migration_hosts") or {}),role:target_domain}}
+        try:
+            created_tok=dns_workflow(planned_state,[role])
+        except Stop as err:
+            print(err)
+            return "cancelled","",False
+        got2={ip_identity(a).compressed for a in dns_addresses(target_domain) if ip_identity(a)}
+        status="done" if got2 and got2==want else "waiting_dns"
+        return status,created_tok or "",bool(created_tok)
+
+    if not state.get("zone"):
+        zone=host(ask("授权的根域名区域（例如 example.com）"))
+        protect_domain(zone)
+        state={**state,"zone":zone}
+        steps["zone"]="done"
+        state=save_mig(state)
+    else:
+        steps["zone"]="done"
+
+    # Phase 1: Domain ingress DNS + domain nodes
+    if ingress(state,"domain") and any(node.get("role")=="domain" for node in state.get("access",{}).values()):
+        steps["domain_dns"]="done"
+        steps["domain_nodes"]="done"
+    else:
+        if not ingress(state,"domain"):
+            entry=entry_options(state,"domain")
+            state.setdefault("ingress",{})["domain"]=entry
+            state=save_mig(state)
+        dom_host=ingress(state,"domain")["host"]
+        dns_st,token,_=ensure_role_dns(state,"domain",dom_host,selected_addresses(state))
+        if dns_st=="cancelled":
+            steps["domain_dns"]="waiting_dns"
+            steps["domain_nodes"]="pending"
+            state=save_mig(state,"部分完成（待续接）")
+            subscription(state,state["client_name"])
+            print_summary("部分完成（待续接）")
+            print("已取消当前 DNS 配置；原 IP 节点与 IP 原生订阅保持可用，后续可重跑 07 → 5 续接。")
+            return state
+        steps["domain_dns"]=dns_st
+        state=save_mig(state)
+        try:
+            batch(role="domain",dns_token=token)
+            state=current()
+            steps["domain_dns"]="done"
+            steps["domain_nodes"]="done"
+            state=save_mig(state)
+        except PrerequisitePending as pending_err:
+            steps["domain_nodes"]="waiting_dns" if is_dns_pending(pending_err) else "waiting_cert"
+            if is_dns_pending(pending_err):
+                steps["domain_dns"]="waiting_dns"
+            state=save_mig(current(),"部分完成（待续接）")
+            subscription(state,state["client_name"])
+            print_summary("部分完成（待续接）")
+            print("原 IP 节点与 IP 原生订阅仍正常；待前置条件就绪后可重跑 07 → 5 续接：",pending_err)
+            return state
+        except (Stop,OSError,ValueError,http.client.HTTPException):
+            steps["domain_nodes"]="failed"
+            state=save_mig(current(),"部分完成（待续接）")
+            subscription(state,state["client_name"])
+            print_summary("部分完成（待续接）")
+            raise
+
+    # Phase 2: Second-domain native subscription alias
+    if state.get("subscription_alias"):
+        steps["subscription_alias"]="done"
+    elif confirm("为当前部署开通第二域名原生 HTTPS 订阅（保留原 IP 原生订阅）"):
+        try:
+            manage_subscription_alias(state)
+            state=current()
+            steps["subscription_alias"]="done" if state.get("subscription_alias") else "skipped"
+            state=save_mig(state)
+        except (Stop,OSError,ValueError,http.client.HTTPException):
+            steps["subscription_alias"]="failed"
+            state=save_mig(current(),"部分完成（待续接）")
+            subscription(state,state["client_name"])
+            print_summary("部分完成（待续接）")
+            raise
+    else:
+        steps["subscription_alias"]="skipped"
+        state=save_mig(state)
+
+    # Phase 3 & 4: Sub-Store HTTPS admin & formal aggregate domain migration
+    sub=json.loads(SUBSTATE.read_text()) if SUBSTATE.is_file() else {}
+    if sub.get("owned") and (sa:=state.get("store_admin")):
+        if not ip_identity(sa["domain"]):
+            steps["store_admin_dns"]="done"
+            steps["store_admin_migrate"]="done"
+        else:
+            target=store_admin_host(state)
+            if confirm(f"将 Sub-Store HTTPS 后台从 {sa['domain']} 升级至域名 {target}（保留密码、端口、来源与集合）"):
+                exp_addrs=selected_addresses(state) if (ipv6_enabled(state) and not sa.get("network")) else (state["address"],)
+                dns_st,token,auto_dns=ensure_role_dns(state,"store-admin",target,exp_addrs)
+                steps["store_admin_dns"]="waiting_dns" if dns_st=="cancelled" else dns_st
+                if dns_st!="done" and not auto_dns:
+                    steps["store_admin_migrate"]="pending"
+                    state=save_mig(state,"部分完成（待续接）")
+                else:
+                    try:
+                        state=migrate_store_admin_domain(state,sub,target,dns_token=token,dns_wait=auto_dns)
+                        steps["store_admin_dns"]="done"
+                        steps["store_admin_migrate"]="done"
+                        state=save_mig(state)
+                    except PrerequisitePending as pending_err:
+                        if is_dns_pending(pending_err):
+                            steps["store_admin_dns"]="waiting_dns"
+                            steps["store_admin_migrate"]="pending"
+                        else:
+                            steps["store_admin_dns"]="done"
+                            steps["store_admin_migrate"]="waiting_cert"
+                        state=save_mig(current(),"部分完成（待续接）")
+                    except (Stop,OSError,ValueError,http.client.HTTPException):
+                        steps["store_admin_migrate"]="failed"
+                        state=save_mig(current(),"部分完成（待续接）")
+                        subscription(state,state["client_name"])
+                        print_summary("部分完成（待续接）")
+                        raise
+            else:
+                steps["store_admin_dns"]="skipped"
+                steps["store_admin_migrate"]="skipped"
+                state=save_mig(state)
+    else:
+        steps["store_admin_dns"]="not_applicable"
+        steps["store_admin_migrate"]="not_applicable"
+
+    sub=json.loads(SUBSTATE.read_text()) if SUBSTATE.is_file() else {}
+    if sub.get("owned") and (pub:=sub.get("publication")):
+        if not ip_identity(pub["domain"]):
+            steps["aggregate_dns"]="done"
+            steps["aggregate_migrate"]="done"
+        else:
+            suggested=host(f"merge-{state['label']}.{state['zone']}")
+            if confirm(f"将正式聚合发布从 {pub['domain']} 升级至域名 {suggested}（保留原有私密 Token 与集合）"):
+                exp_addrs=tuple(pub.get("origin_addresses",[pub.get("origin_address",state["address"])]))
+                dns_st,token,auto_dns=ensure_role_dns(state,"aggregate",suggested,exp_addrs)
+                steps["aggregate_dns"]="waiting_dns" if dns_st=="cancelled" else dns_st
+                if dns_st!="done" and not auto_dns:
+                    steps["aggregate_migrate"]="pending"
+                    state=save_mig(state,"部分完成（待续接）")
+                else:
+                    try:
+                        sub=migrate_aggregate_domain(state,sub,suggested,dns_token=token,dns_wait=auto_dns)
+                        steps["aggregate_dns"]="done"
+                        steps["aggregate_migrate"]="done"
+                        state=save_mig(state)
+                    except PrerequisitePending as pending_err:
+                        if is_dns_pending(pending_err):
+                            steps["aggregate_dns"]="waiting_dns"
+                            steps["aggregate_migrate"]="pending"
+                        else:
+                            steps["aggregate_dns"]="done"
+                            steps["aggregate_migrate"]="waiting_cert"
+                        state=save_mig(current(),"部分完成（待续接）")
+                    except (Stop,OSError,ValueError,http.client.HTTPException):
+                        steps["aggregate_migrate"]="failed"
+                        state=save_mig(current(),"部分完成（待续接）")
+                        subscription(state,state["client_name"])
+                        print_summary("部分完成（待续接）")
+                        raise
+            else:
+                steps["aggregate_dns"]="skipped"
+                steps["aggregate_migrate"]="skipped"
+                state=save_mig(state)
+    else:
+        steps["aggregate_dns"]="not_applicable"
+        steps["aggregate_migrate"]="not_applicable"
+
+    subscription(state,state["client_name"])
+    active_statuses=[v for v in steps.values() if v!="not_applicable"]
+    if any(v in ("failed","pending","waiting_dns","waiting_cert") for v in active_statuses):
+        overall="部分完成（待续接）"
+    elif any(v=="skipped" for v in active_statuses):
+        overall="部分完成（含用户主动跳过项）"
+    else:
+        overall="全部完成"
+    state=save_mig(state,overall)
+    print_summary(overall)
+    if overall=="全部完成":
+        print("原有 IP 节点与原 IP 订阅保持可用，新增域名入口见菜单 03 → 9 与 05 → 6 / 11。")
+    else:
+        print("原有 IP 节点与原 IP 订阅保持可用；后续可随时再次运行菜单 07 → 5 续接未完成项。")
+    return state
+
+
+def restore_terminal():
+    descriptor=os.environ.get("VIAZEN_TTY")
+    if not descriptor:
+        raise Stop("请在有交互终端的 SSH 会话运行 bash viazen.sh，或用 status 查看状态。")
+    os.dup2(int(descriptor),0)
+    sys.stdin=os.fdopen(0,"r",encoding="utf-8",errors="strict",closefd=False)
+
+
+def main_menu():
+    restore_terminal()
+    try:
+        import readline
+    except ImportError:
+        pass
+    print("ViaZen V"+RELEASE+" Ultimate")
+    status()
+    menu="""
+01  首次智能部署 / 完整部署 / 继续未完成任务
+02  节点管理 / 批量新增
+03  远程订阅 / 二维码
+04  网页后台 / 账号管理
+05  Sub-Store 订阅聚合
+06  CDN / Tunnel 入口管理
+07  域名 / SSL / 自动续期
+08  防火墙 / 端口 / SSH 防护
+09  网络优化 / BBR / 带宽
+10  网络体检 / 性能检测
+11  备份 / 恢复 / 高级运维
+12  私密交付中心 / 后台、订阅与二维码
+00  退出"""
+    print(menu)
+    while True:
+        try:
+            selected=ask("请输入编号（? 显示菜单）",0)
+            if selected=="?":
+                print(menu)
+                continue
+            if selected.isascii() and selected.isdigit():
+                selected=(selected.lstrip("0") or "0").zfill(2)
+            if selected=="00":
+                print("日常维护：bash /usr/local/lib/viazen/viazen.sh")
+                return
+            if selected=="10":
+                network_check()
+                continue
+            if selected=="03":
+                show_links(current(),select=True)
+                continue
+            if selected=="12":
+                delivery_center(current())
+                continue
+            actions={"01":"部署或续接","02":"批量新增节点","04":"后台与账号维护","05":"Sub-Store 管理",
+                     "06":"CDN / Tunnel 维护","07":"DNS / 证书维护","08":"防火墙 / SSH 维护",
+                     "09":"网络参数维护","11":"备份 / 恢复 / 高级维护"}
+            if selected not in actions:
+                print("无效编号。")
+                continue
+            with shell_lock(actions[selected]):
+                if selected=="01": wizard()
+                elif selected=="02": batch()
+                elif selected=="04":
+                    choose_action({"1":("部署总览",lambda: overview(current())),
+                                   "2":("管理员账号维护",lambda: show_initial(current())),
+                                   "3":("HTTPS 后台切换及恢复",lambda: manage_dashboard(current()))})
+                elif selected=="05": substore_info()
+                elif selected=="06": ingress_menu(current())
+                elif selected=="07":
+                    choose_action({"1":("按入口配置 DNS",lambda: add_dns(current())),
+                                   "2":("证书与自动续期",lambda: renew_check(current())),
+                                   "3":("域名、端口及订阅检查",lambda: diagnostics(current())),
+                                   "4":("IP 部署的第二域名订阅",lambda: manage_subscription_alias(current())),
+                                   "5":("从无域名升级为域名部署",lambda: upgrade_ip_to_domain(current()))})
+                elif selected=="08":
+                    choose_action({"1":("端口和 SSH 防护",lambda: port_center(current())),
+                                   "2":("严格防火墙试用及安全回退",lambda: strict_guard(current(),verify=smart_trial_health))})
+                elif selected=="09": bbr()
+                elif selected=="11":
+                    choose_action({"1":("创建数据库备份",official_backup),
+                                   "2":("恢复数据库",lambda: restore(current())),
+                                   "3":("导出受管配置和私钥恢复包",backup_project),
+                                   "4":("中断恢复",lambda: recover(current())),
+                                   "5":("卸载 ViaZen 系统入口",lambda: cleanup_entry(current())),
+                                   "6":("仅安装固定版本 S-UI",install),
+                                   "7":("安全跨机恢复受管配置",restore_project),
+                                   "8":("REALITY 候选资料：添加、检查、编辑或删除",lambda: reality_candidate_menu(current())),
+                                   "9":("预览旧节点场景名称迁移（只读）",lambda: node_name_migration_preview(current()))})
+        except (Stop,OSError,ValueError) as exc:
+            print(str(exc) if isinstance(exc,Stop) else "无法完成操作。请从状态和诊断查看对应服务。")
+        except SessionEnded:
+            raise
+        except KeyboardInterrupt:
+            print("\n当前操作已中断。已发生的更改请从状态或中断恢复核对。")
+        except EOFError:
+            print()
+            return
+
+
+def choose_action(actions):
+    for key,(title,_) in actions.items():
+        print(key,title)
+    choice=menu_choice("选择操作，0 返回",("0",*actions),0)
+    if choice in actions:
+        actions[choice][1]()
+
+
+def recover_entry_upgrade(journal,saved,conf):
+    record=private_record(journal,limit=128*1024)
+    if record is None:
+        raise Stop("升级检查点无法安全读取。已保留现有文件，需核对。")
+    data=json.loads(record)
+    old,after=data["old"],data["next"]
+    original=base64.b64decode(data["config"],validate=True)
+    if (not re.fullmatch(r"[a-f0-9]{64}",old) or saved.name!=f"viazen-{old}.sh"
+            or saved.is_symlink() or file_sha(saved)!=old or file_sha(SCRIPT) not in (old,after)
+            or conf.is_symlink() or file_sha(conf) not in (hashlib.sha256(original).hexdigest(),data["target"])):
+        raise Stop("升级检查点与实际文件不一致。已保留现场。")
+    atomic(SCRIPT,saved.read_bytes(),0o700)
+    atomic(conf,original)
+    operation(["nginx","-t","-c",conf],name="核验恢复的 Sub-Store 管理配置")
+    action="reload" if active(STORE_ADMIN_SERVICE) else "start"
+    operation(["systemctl",action,STORE_ADMIN_SERVICE],name="恢复原 Sub-Store 管理配置")
+    journal.unlink()
+    print("已恢复原维护入口及 Sub-Store HTTPS 配置。")
+
+
+def upgrade_admin_config(state,conf):
+    if not (entry:=state.get("store_admin")):
+        return None
+    sub=json.loads(SUBSTATE.read_text())
+    if not sub.get("owned") or not active(STORE_ADMIN_SERVICE) or conf.is_symlink():
+        raise Stop("Sub-Store HTTPS 入口必须由 ViaZen 管理并健康运行后才能升级。")
+    substore_health(sub)
+    before=conf.read_bytes()
+    domain,p=entry["domain"],entry["port"]
+    mode=nginx_http2_mode()
+    files=[conf.parent/name for name in ("fullchain.pem","privkey.pem")]
+    auth=Path("/etc/viazen-store-auth/users")
+    # Preserve the exact registered listener families. An entry upgrade does not change DNS or firewall scope.
+    args=(domain,p,entry.get("network"),sub["port"],*files,auth)
+    flags={"ipv4":bool(re.search(br"(?m)^\s*listen 0\.0\.0\.0:",before)),
+           "ipv6":bool(re.search(br"(?m)^\s*listen \[::\]:",before))}
+    desired=store_admin_config(*args,**flags,http2_mode=mode).encode()
+    if before==desired:
+        return None
+    legacy={store_admin_config(*args,**flags,browser_compat=False).encode(),
+            *(store_admin_config(*args,**flags,http2_mode=h2).encode() for h2 in ("","listen","directive"))}
+    if before not in legacy or not all(f.is_file() and not f.is_symlink() for f in (*files,auth)):
+        raise Stop("现有 Sub-Store 管理配置含未识别变更。已保留原配置与维护入口。")
+    check_store_admin_prereqs("nginx")
+    return before,desired,(domain,p,sub,files,auth,mode)
+
+
+def upgrade_entry():
+    require_root()
+    state=current()
+    verify_sui_version()
+    if not SCRIPT.is_file() or SCRIPT.is_symlink():
+        raise Stop("未发现可升级的 ViaZen 系统入口。")
+    journal=BASE/"entry-upgrade.json"
+    conf=BASE/"substore-admin"/"nginx.conf"
+    if journal.exists() or journal.is_symlink():
+        raw=private_record(journal,limit=128*1024)
+        if raw is None or not re.fullmatch(r"[a-f0-9]{64}",str(old_key:=json.loads(raw).get("old"))):
+            raise Stop("升级检查点不完整。已保留现场。")
+        recover_entry_upgrade(journal,SCRIPT.with_name(f"viazen-{old_key}.sh"),conf)
+    old=SCRIPT.read_bytes()
+    new=Path(sys.argv[1]).resolve().read_bytes()
+    change=upgrade_admin_config(state,conf) if (not state.get("staged") and not state.get("admin_locked")) else None
+    if state.get("staged") or state.get("admin_locked"):
+        raise Stop("当前部署存在待恢复的事务，恢复后再升级维护入口。")
+    if new==old and change is None:
+        print("当前版本已安装。")
+        return
+    oldhash=hashlib.sha256(old).hexdigest()
+    saved=SCRIPT.with_name("viazen-"+oldhash+".sh")
+    if saved.exists() and (saved.is_symlink() or saved.read_bytes()!=old):
+        raise Stop("已有回退入口与当前文件不符。")
+    if not saved.exists():
+        atomic(saved,old,0o700)
+    if change:
+        before,target,(domain,p,sub,(chain,key),auth,mode)=change
+        auth_before=file_sha(auth)
+        with tempfile.TemporaryDirectory(dir=conf.parent) as work:
+            candidate=Path(work)/"nginx.conf"
+            atomic(candidate,target)
+            operation(["nginx","-t","-c",candidate],name="核验 Sub-Store HTTPS 兼容配置")
+        atomic(journal,json.dumps({"old":oldhash,"next":hashlib.sha256(new).hexdigest(),
+                                  "config":base64.b64encode(before).decode(),
+                                  "target":hashlib.sha256(target).hexdigest()}))
+        try:
+            atomic(conf,target)
+            operation(["systemctl","reload",STORE_ADMIN_SERVICE])
+            for attempt in range(12):
+                try:
+                    store_admin_https_probe(domain,p,sub,nginx="nginx",chain=chain,key=key,positive_share=False)
+                    if mode and store_admin_alpn(domain,p)!="h2":
+                        raise Stop("Sub-Store HTTPS 未使用已配置的 HTTP/2。")
+                    break
+                except (Stop,OSError,http.client.HTTPException):
+                    if attempt==11:
+                        raise
+                    time.sleep(.25)
+            if file_sha(auth)!=auth_before:
+                raise Stop("Sub-Store HTTPS 认证文件校验失败。")
+            atomic(SCRIPT,new,0o700)
+        except (Stop,OSError,ValueError,http.client.HTTPException,KeyboardInterrupt):
+            recover_entry_upgrade(journal,saved,conf)
+            raise
+        journal.unlink()
+        print("Sub-Store HTTPS 兼容配置已自动重载并核验。")
+    else:
+        atomic(SCRIPT,new,0o700)
+    if FEDSTATE.is_file() and active(FED_SERVICE):
+        try:
+            operation(["systemctl","restart",FED_SERVICE],name="重启联合同步守护服务")
+        except (Stop,OSError):
+            atomic(SCRIPT,old,0o700)
+            operation(["systemctl","restart",FED_SERVICE],check=False)
+            raise Stop("升级后重启联合同步守护服务失败，已回退原维护入口。") from None
+    print("已替换 ViaZen 维护入口。回退文件",saved)
+
+
+def file_sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream,"sha256").hexdigest()
+
+
+def database_integrity(path):
+    try:
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as db:
+            if db.execute("PRAGMA quick_check").fetchall()!=[("ok",)]:
+                raise Stop("数据库完整性检查未通过。")
+    except sqlite3.Error:
+        raise Stop("无法验证官方 SQLite 数据库。") from None
+
+
+def storage_backup(folder):
+    existing=DB/"s-ui.db"
+    if not existing.is_file() or existing.is_symlink():
+        raise Stop("未发现符合预期的官方数据库。")
+    copied=folder/"old.db"
+    try:
+        with contextlib.closing(sqlite3.connect(existing.as_uri()+"?mode=ro",uri=True)) as src, \
+             contextlib.closing(sqlite3.connect(copied)) as dest:
+            src.backup(dest)
+    except sqlite3.Error:
+        raise Stop("无法创建兼容的旧版数据库快照。") from None
+    database_integrity(copied)
+
+
+def sui_probe(state,versions):
+    for attempt in range(25):
+        try:
+            if not active("s-ui.service") or sui_versions()!=versions:
+                raise Stop("S-UI 服务版本不一致。")
+            if state.get("native_admin"):
+                check_native_dashboard(state)
+            else:
+                with socket.create_connection(("127.0.0.1",state["panel_port"]),timeout=3):
+                    pass
+            if state.get("public"):
+                subscription(state,state["client_name"])
+                subscription(state,"viazen-invalid-upgrade-probe",reject=True)
+            return
+        except (Stop,OSError,ValueError):
+            if attempt==24:
+                raise Stop("S-UI、管理端口或已有订阅未通过升级复验。") from None
+            time.sleep(.4)
+
+
+def sui_recovery_folder():
+    directory=BASE/"backups"
+    pointer=directory/"upstream-rollback"
+    if pointer.exists():
+        generation=pointer.read_text().strip()
+        if not re.fullmatch(r"s-ui-1\.6\.8-to-1\.6\.9-[a-f0-9]{20}",generation):
+            raise Stop("上游回滚检查点标识无效。")
+        return directory/generation
+    return directory/"s-ui-1.6.8-to-1.6.9"
+
+
+def restore_sui_generation(state,folder):
+    marker=folder/"generation.json"
+    record=json.loads(marker.read_text())
+    for key in ("old.db","sui","entry.sh","state.json"):
+        path=folder/key
+        if path.is_symlink() or file_sha(path)!=record[key]:
+            raise Stop("旧版回滚文件完整性核对失败。")
+    database_integrity(folder/"old.db")
+    if state!=json.loads((folder/"state.json").read_text()):
+        raise Stop("ViaZen 管理状态已变更，需核对升级后的入口和设置，再恢复旧检查点。")
+    if sui_versions(folder/"sui")!=OLD_SUI:
+        raise Stop("旧版回滚程序版本不一致。")
+    operation(["systemctl","stop","s-ui.service"])
+    account=pwd.getpwnam(ACCOUNT)
+    for sidecar in ("s-ui.db-wal","s-ui.db-shm","s-ui.db-journal"):
+        (DB/sidecar).unlink(missing_ok=True)
+    db=DB/"s-ui.db"
+    atomic(db,(folder/"old.db").read_bytes())
+    os.chown(db,account.pw_uid,account.pw_gid)
+    atomic(BIN,(folder/"sui").read_bytes(),0o755)
+    atomic(SCRIPT,(folder/"entry.sh").read_bytes(),0o700)
+    atomic(BIN.parent/".viazen","S-UI "+OLD_SUI[0]+"\n")
+    operation(["systemctl","start","s-ui.service"])
+    sui_probe(state,OLD_SUI)
+    print("已回退 S-UI 及兼容数据库。")
+
+
+def upgrade_sui(state,*,archive_path=None):
+    if sui_versions()!=OLD_SUI or state.get("staged") or state.get("admin_locked"):
+        raise Stop("当前状态无法从固定旧版升级。")
+    sui_probe(state,OLD_SUI)
+    with tempfile.TemporaryDirectory(dir=BASE) as directory:
+        work=Path(directory)
+        if archive_path is not None and (not archive_path.is_file() or archive_path.is_symlink()
+                or not 0<archive_path.stat().st_size<=180*1024**2 or file_sha(archive_path)!=SUI_SHA256):
+            raise Stop("S-UI 离线发行包的大小或 SHA-256 与固定版本不符。")
+        candidate=unpack_sui(archive_path or fetch_sui(),work)
+        operation(["systemctl","stop","s-ui.service"])
+        recorded=False
+        try:
+            storage_backup(work)
+            hashes={"old.db":file_sha(work/"old.db"),"sui":file_sha(BIN),"entry.sh":file_sha(SCRIPT)}
+            state_data=json.dumps(state,sort_keys=True)
+            generation=hashlib.sha256(json.dumps(hashes,sort_keys=True).encode()+state_data.encode()).hexdigest()[:20]
+            root=BASE/"backups"/("s-ui-1.6.8-to-1.6.9-"+generation)
+            if root.exists():
+                old=json.loads((root/"generation.json").read_text())
+                if any(old.get(key)!=value or file_sha(root/key)!=value for key,value in hashes.items()) or file_sha(root/"state.json")!=old.get("state.json") or json.loads((root/"state.json").read_text())!=state:
+                    raise Stop("既有回滚检查点与当前数据不同，已保留该检查点。")
+                print("复用已验证的 1.6.8 回滚检查点。")
+            else:
+                root.mkdir(parents=True,mode=0o700)
+                atomic(root/"sui",BIN.read_bytes(),0o700)
+                atomic(root/"entry.sh",SCRIPT.read_bytes(),0o700)
+                atomic(root/"state.json",state_data)
+                (work/"old.db").chmod(0o600)
+                (work/"old.db").replace(root/"old.db")
+                hashes["state.json"]=file_sha(root/"state.json")
+                atomic(root/"generation.json",json.dumps(hashes))
+            atomic(root.parent/"upstream-rollback",root.name+"\n")
+            recorded=True
+            atomic(BIN,candidate.read_bytes(),0o755)
+            as_sui("migrate",name="官方数据库迁移")
+            database_integrity(DB/"s-ui.db")
+            operation(["systemctl","start","s-ui.service"])
+            sui_probe(state,(SUI_VERSION,CORE_VERSION))
+            atomic(BIN.parent/".viazen","S-UI "+SUI_VERSION+"\n")
+            upgrade_entry()
+        except (Stop,OSError,ValueError,KeyboardInterrupt):
+            if recorded:
+                restore_sui_generation(state,root)
+            else:
+                operation(["systemctl","start","s-ui.service"],check=False)
+            raise
+    print("S-UI",SUI_VERSION,"与 sing-box",CORE_VERSION,"已通过升级复验。回滚目录",root)
+
+
+def upgrade(archive_path=None):
+    require_root()
+    restore_terminal()
+    with shell_lock():
+        state=current()
+        if state.get("staged") or state.get("admin_locked") or state.get("phase")=="安装准备":
+            raise Stop("现有部署有待恢复的事务，请先按原版本完成恢复。")
+        for unit in ("s-ui.service","viazen-guard.service"):
+            if not active(unit):
+                raise Stop(unit+" 未运行，请先恢复现有部署。")
+        if state.get("public"):
+            subscription(state,state["client_name"])
+        if sui_versions()==OLD_SUI:
+            if not confirm("升级固定版 S-UI 和内置核心。面板及代理服务会短暂重启"):
+                return
+            upgrade_sui(state,archive_path=archive_path)
+        else:
+            upgrade_entry()
+        print("维护入口已就绪。既有节点未作纠错；可从菜单 07 → 3 检查入站与订阅一致性。")
+    main_menu()
+
+
+def main():
+    option=sys.argv[2:]
+    if not option:
+        main_menu()
+    elif option==["status"]:
+        status()
+    elif option==["backup"]:
+        with shell_lock("S-UI 数据库备份"): official_backup()
+    elif option==["upgrade-entry"]:
+        with shell_lock("维护入口升级"): upgrade_entry()
+    elif option and option[0]=="upgrade" and len(option)<=2:
+        upgrade(Path(option[1]).resolve() if len(option)==2 else None)
+    elif option==["rollback-sui"]:
+        with shell_lock("S-UI 回退"):
+            restore_terminal()
+            if confirm("按升级前检查点回退；升级后的 S-UI 数据变更会被替换"):
+                restore_sui_generation(current(),sui_recovery_folder())
+    elif option==["renew-hook"]:
+        renew_hook()
+    elif option==["acme-renew"]:
+        acme_renew()
+    elif option==["confirm-firewall"]:
+        record_firewall_confirmation()
+    elif option==["federation-daemon"]:
+        run_federation_daemon()
+    elif option==["federation-sync"]:
+        require_root()
+        cur=fed_sync_now(force_reconcile=True)
+        print("联合聚合同步完成：",", ".join(fed_member_slugs(cur).values()))
+    elif option in (["--help"],["-h"]):
+        print("ViaZen V"+RELEASE+" Ultimate\nbash viazen.sh 打开中文菜单\nbash viazen.sh status 查看状态\nsudo bash viazen.sh backup 创建官方数据库备份")
+    else:
+        raise Stop("未知参数，可用 --help 查看。")
+
+
+if __name__=="__main__":
+    signal.signal(signal.SIGHUP,session_ended)
+    signal.signal(signal.SIGTERM,session_ended)
+    try:
+        main()
+    except (KeyboardInterrupt,EOFError):
+        print("\n会话已结束。下次从状态或原部署计划检查未完成事项。",file=sys.stderr)
+        sys.exit(130)
+    except (Stop,OSError,ValueError) as exc:
+        print(str(exc) if isinstance(exc,Stop) else "操作失败，请检查系统和服务状态。",file=sys.stderr)
+        sys.exit(1)
+PY

@@ -1,0 +1,65 @@
+--- a/backend/src/restful/index.js
++++ b/backend/src/restful/index.js
+@@ -31,7 +31,7 @@
+ import registerParserRoutes from './parser';
+ import registerLogRoutes from './logs';
+ import registerAgeRoutes from './age';
+-import { consumeShareToken } from './token';
++import { consumeShareToken, findShareToken } from './token';
+ import { AGE_PUBLIC_KEY } from '@/utils/age';
+ import getFs from '@/runtime/fs';
+ import getPath from '@/runtime/path';
+@@ -88,6 +88,42 @@
+                     }
+                     next();
+                     return;
++                }
++                if(be_merge && /^\/share\/(sub|col)(\/|$)/.test(req.path)) {
++                    const match = /^\/share\/(sub|col)\/([^/?]+)(?:\/([A-Za-z0-9-]+))?\?([^#]+)$/.exec(req.originalUrl);
++                    if (!match) return res.status(404).end();
++                    if (req.method !== "GET" && req.method !== "HEAD") return res.status(405).end();
++                    const [, type, encodedName, pathTarget, query] = match;
++                    const standard = /^token=([A-Za-z0-9_-]{21,96})(?:&target=([A-Za-z0-9-]+))?$/.exec(query);
++                    const targetFirst = standard ? null : /^target=([A-Za-z0-9-]+)&token=([A-Za-z0-9_-]{21,96})$/.exec(query);
++                    if (!standard && !targetFirst) return res.status(404).end();
++                    const token = standard ? standard[1] : targetFirst[2];
++                    const queryTarget = standard ? standard[2] : targetFirst[1];
++                    const target = pathTarget || queryTarget;
++                    const allowed = ["V2Ray","URI","ClashMeta","Clash","Shadowrocket","Stash","Surge","Loon","QX","sing-box","JSON"];
++                    if ((pathTarget && queryTarget) || (target && !allowed.includes(target))) return res.status(404).end();
++                    let name;
++                    try { name = decodeURIComponent(encodedName); } catch { return res.status(404).end(); }
++                    const encoding = encodedName.replace(/%[0-9a-f]{2}/gi, escape =>
++                        /^%(21|27|28|29|2A)$/i.test(escape) ? decodeURIComponent(escape) : escape.toUpperCase());
++                    if (encodeURIComponent(name) !== encoding || /[\/\\\x00-\x1f\x7f]|%[0-9a-f]{2}/i.test(name) || name === "." || name === "..") {
++                        return res.status(404).end();
++                    }
++                    const identity = { token, type, name };
++                    const share = req.method === "HEAD" ? findShareToken(identity) : consumeShareToken(identity);
++                    if (!share) return res.status(404).end();
++                    req.subStoreShareToken = share;
++                    const agent = req.headers["user-agent"] || "";
++                    const verge = /\bclash-verge(?:-rev)?(?:[\/\s]|$)/i.test(agent);
++                    if (target) req.query.target = target;
++                    else if (verge || /^mihomo(?:[\/\s]|$)/i.test(agent)) req.query.target = "ClashMeta";
++                    if (verge && !target) {
++                        const send = res.send.bind(t);
++                        res.send = body => send(res.statusCode === 200 && typeof body === "string" && /^proxies:\s*\n\s*-/.test(body)
++                            ? body.trimEnd() + "\nmode: rule\nproxy-groups:\n  - name: ViaZen\n    type: select\n    include-all-proxies: true\nrules:\n  - MATCH,ViaZen\n"
++                            : body);
++                    }
++                    return next();
+                 }
+                 const pathname =
+                     decodeURIComponent(req._parsedUrl.pathname) || '/';
+--- a/backend/src/core/proxy-utils/producers/v2ray.js
++++ b/backend/src/core/proxy-utils/producers/v2ray.js
+@@ -17,7 +17,7 @@
+             }
+         });
+ 
+-        return Base64.encode(result.join('\n'));
++        return Base64.encode(result.filter(Boolean).join('\n'));
+     };
+ 
+     return { type, produce };
