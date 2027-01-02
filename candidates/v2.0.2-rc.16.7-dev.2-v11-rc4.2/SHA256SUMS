@@ -1,0 +1,9 @@
+37901b408a2f00b7c9e61dcb10e63b6e6d50c2380cc4c563fd3c83c2f653aeaf  README.md
+fdff50c6851ddc060d88c5326637e8b45664da1788951b669702d9a8f5756f69  REALITY-SNAPSHOT.md
+08e3bf9a0da8b80a8ca22489937661f31d3f851cd37a27033645bb05bbe4da90  sources/SUBSTORE-AGPL-3.0.txt
+3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986  sources/SUBSTORE-FRONTEND-GPL-3.0.txt
+5fda447f2c87bb9cc29ed1aa6549bc539a9effa1b88d35a51ed83fc70f4b8cde  sources/sub-store-2.44.31-upstream.tar.gz
+56e0e858221c5f0e8c3bd7033251a320b22cdba1e4b17d57bbcd7c8202237f5e  sources/sub-store-2.44.31-viazen-share.patch
+bda6e33a3ed8d746c256ede7eaa4510d840e2f078c0c9d321ee1cc5b78ec5812  sources/sub-store-frontend-2.34.5-upstream.tar.gz
+affd67501a1255237588299b1fa7e5ed1f81286b29cd9436cd65d45430c892c0  sources/sub-store-frontend-2.34.5-viazen-copy.patch
+ec8fe53b0b7d9cb4f0e887e54154779282e509fb24d3a44258102e93aa7c6c34  viazen.sh
