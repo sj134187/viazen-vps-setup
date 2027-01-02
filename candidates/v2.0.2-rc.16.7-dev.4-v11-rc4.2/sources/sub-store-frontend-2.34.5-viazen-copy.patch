@@ -1,0 +1,13 @@
+--- a/src/components/SubListItem.vue
++++ b/src/components/SubListItem.vue
+@@ -972,6 +972,10 @@
+ };
+ 
+ const onClickCopyLink = async () => {
++  if (window.location.protocol === "https:" &&
++      new URL(host.value, window.location.href).origin === window.location.origin) {
++    return onClickShareLink();
++  }
+   const url = `${host.value}/download/${
+     props.type === "collection" ? "collection/" : ""
+   }${encodeURIComponent(name)}`;
